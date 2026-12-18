@@ -220,6 +220,8 @@ setInterval(() => {
             messageKey: msg.messageKey || msg.id,
             fromEmail: msg.from || msg.analysis?.sender?.email || "",
             fromName: msg.analysis?.sender?.fullName || "",
+            to: msg.to || "",
+            cc: msg.cc || "",
             subject: msg.subject || "",
             body,
             attachments: (msg.attachmentFiles || msg.attachments || []).map((a) => typeof a === "string" ? a : a.filename || a.name || ""),
@@ -345,8 +347,17 @@ async function ensureBrandCatalogLoaded() {
     const aliasCount = stats.brandAliasCount || 0;
     if (aliasCount < 5000) {
       console.log(`[startup] Brand aliases: ${aliasCount} < 5000, importing catalog...`);
-      const { readFileSync } = await import("node:fs");
-      const catalogPath = new URL("../data/brand-catalog.json", import.meta.url);
+      const { readFileSync, existsSync } = await import("node:fs");
+      // The Railway volume mounts at /app/data and shadows the image's data/,
+      // so seed copies ship in seed/ (outside the volume). Fall back to data/ locally.
+      const catalogPath = [
+        new URL("../seed/brand-catalog.json", import.meta.url),
+        new URL("../data/brand-catalog.json", import.meta.url)
+      ].find((u) => existsSync(u));
+      if (!catalogPath) {
+        console.error("[startup] brand-catalog.json not found in seed/ or data/");
+        return;
+      }
       const catalog = JSON.parse(readFileSync(catalogPath));
       const result = detectionKb.importBrandCatalog(catalog.brands || catalog);
       console.log(`[startup] Brand catalog imported: +${result.added} aliases (total: ${result.total})`);
@@ -558,6 +569,8 @@ async function finalizeProjectRun(job, project, run) {
               messageKey: msg.messageKey || msg.id,
               fromEmail: msg.from || msg.analysis?.sender?.email || "",
               fromName: msg.analysis?.sender?.fullName || "",
+              to: msg.to || "",
+              cc: msg.cc || "",
               subject: msg.subject || "",
               body,
               attachments: (msg.attachmentFiles || msg.attachments || []).map((a) => typeof a === "string" ? a : a.filename || a.name || ""),
@@ -1306,6 +1319,8 @@ async function handleApi(req, res, url) {
               messageKey: msg.messageKey || msg.id,
               fromEmail: msg.from || msg.analysis?.sender?.email || "",
               fromName: msg.analysis?.sender?.fullName || "",
+              to: msg.to || "",
+              cc: msg.cc || "",
               subject: msg.subject || "",
               body,
               attachments: (msg.attachmentFiles || msg.attachments || []).map((a) => typeof a === "string" ? a : a.filename || a.name || ""),
@@ -1521,6 +1536,8 @@ async function handleApi(req, res, url) {
               messageKey: msg.messageKey || msg.id,
               fromEmail: msg.from || msg.analysis?.sender?.email || "",
               fromName: msg.analysis?.sender?.fullName || "",
+              to: msg.to || "",
+              cc: msg.cc || "",
               subject: msg.subject || "",
               body,
               attachments: (msg.attachmentFiles || msg.attachments || []).map((a) => typeof a === "string" ? a : a.filename || a.name || ""),

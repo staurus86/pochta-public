@@ -680,6 +680,7 @@ class DetectionKnowledgeBase {
     // Try multiple locations: dataDir (volume), then app root data/
     const candidates = [
       path.join(this.dataDir, "brand-catalog.json"),
+      path.resolve(process.cwd(), "seed", "brand-catalog.json"),
       path.resolve(process.cwd(), "data", "brand-catalog.json")
     ];
     for (const catalogPath of candidates) {
@@ -699,10 +700,13 @@ class DetectionKnowledgeBase {
 
   seedNomenclatureCatalog() {
     const count = this.db.prepare("SELECT COUNT(*) AS count FROM nomenclature_dictionary").get().count;
-    if (count > 0) return;
+    // A partial seed (container killed after autocommit rows) must not block the rest.
+    // The full dictionary yields 100000 grouped entries; importer is idempotent.
+    if (count >= 100000) return;
 
     const candidates = [
       path.join(this.dataDir, "nomenclature-dictionary.json"),
+      path.resolve(process.cwd(), "seed", "nomenclature-dictionary.json"),
       path.resolve(process.cwd(), "data", "nomenclature-dictionary.json")
     ];
 
@@ -730,6 +734,7 @@ class DetectionKnowledgeBase {
 
     const candidates = [
       path.join(this.dataDir, "company-directory.json"),
+      path.resolve(process.cwd(), "seed", "company-directory.json"),
       path.resolve(process.cwd(), "data", "company-directory.json")
     ];
 
@@ -1502,39 +1507,49 @@ class DetectionKnowledgeBase {
     }
 
     let imported = 0;
-    for (const item of grouped.values()) {
-      const synonyms = Array.from(item.synonyms)
-        .map((value) => cleanup(value))
-        .filter(Boolean)
-        .filter((value, index, array) => array.indexOf(value) === index)
-        .slice(0, 12);
-      insertDictionary.run(
-        item.article,
-        item.articleNormalized,
-        item.brand,
-        item.productName,
-        item.description,
-        JSON.stringify(synonyms),
-        JSON.stringify(Array.from(item.sourceDealIds).slice(0, 20)),
-        item.sourceRows,
-        Number(item.totalQuantity.toFixed(3)),
-        item.minPrice,
-        item.maxPrice,
-        item.priceCount > 0 ? Number((item.sumPrice / item.priceCount).toFixed(2)) : null,
-        now,
-        sourceFile
-      );
-      if (item.brand) {
-        const alias = item.brand.toLowerCase();
-        this.db.prepare(`
-          INSERT INTO brand_aliases (canonical_brand, alias)
-          SELECT ?, ?
-          WHERE NOT EXISTS (
-            SELECT 1 FROM brand_aliases WHERE canonical_brand = ? AND alias = ?
-          )
-        `).run(item.brand, alias, item.brand, alias);
+    const insertAlias = this.db.prepare(`
+      INSERT INTO brand_aliases (canonical_brand, alias)
+      SELECT ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM brand_aliases WHERE canonical_brand = ? AND alias = ?
+      )
+    `);
+    // Bulk import: one transaction instead of 149k autocommit writes. Without it a
+    // fresh Railway volume takes minutes to seed and the healthcheck times out.
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const item of grouped.values()) {
+        const synonyms = Array.from(item.synonyms)
+          .map((value) => cleanup(value))
+          .filter(Boolean)
+          .filter((value, index, array) => array.indexOf(value) === index)
+          .slice(0, 12);
+        insertDictionary.run(
+          item.article,
+          item.articleNormalized,
+          item.brand,
+          item.productName,
+          item.description,
+          JSON.stringify(synonyms),
+          JSON.stringify(Array.from(item.sourceDealIds).slice(0, 20)),
+          item.sourceRows,
+          Number(item.totalQuantity.toFixed(3)),
+          item.minPrice,
+          item.maxPrice,
+          item.priceCount > 0 ? Number((item.sumPrice / item.priceCount).toFixed(2)) : null,
+          now,
+          sourceFile
+        );
+        if (item.brand) {
+          const alias = item.brand.toLowerCase();
+          insertAlias.run(item.brand, alias, item.brand, alias);
+        }
+        imported += 1;
       }
-      imported += 1;
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+      throw error;
     }
 
     this.invalidateCache("brandAliases");

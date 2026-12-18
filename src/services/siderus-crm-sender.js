@@ -1,5 +1,6 @@
 import https from "node:https";
 import { normalizeArticleCode } from "./article-normalizer.js";
+import { classifyAttachmentKind } from "./email-schema-extractor.js";
 
 // n8n test server uses a cert not in Node's bundle; scoped agent for webhook calls only.
 const insecureAgent = new https.Agent({ rejectUnauthorized: false });
@@ -63,6 +64,11 @@ function buildOrderFromMail(lead) {
     const nomenclatureMatches = lead.nomenclatureMatches || [];
     const detectedBrands = lead.detectedBrands || [];
     const mainBrand = detectedBrands[0] || null;
+    const nameByArticle = new Map();
+    for (const p of (lead.productNames || [])) {
+        const key = normalizeArticleCode(p?.article || "").toLowerCase();
+        if (key && p?.name) nameByArticle.set(key, p.name);
+    }
 
     const articleBrandMap = new Map();
     for (const match of nomenclatureMatches) {
@@ -102,14 +108,19 @@ function buildOrderFromMail(lead) {
             seen.add(key);
             return true;
         })
-        .map((item) => ({
-            brand: item.brand
-                || (item.article ? articleBrandMap.get(normalizeArticleCode(item.article).toLowerCase()) : null)
-                || brandFallback,
-            desc: item.descriptionRu || null,
-            item_number: item.article || null,
-            quantity: sanitizePayloadQuantity(item.quantity, item.article)
-        }));
+        .map((item) => {
+            const key = normalizeArticleCode(item.article || "").toLowerCase();
+            return {
+                brand: item.brand
+                    || (item.article ? articleBrandMap.get(key) : null)
+                    || brandFallback,
+                name: item.name || nameByArticle.get(key) || null,
+                desc: item.descriptionRu || null,
+                item_number: item.article || null,
+                quantity: sanitizePayloadQuantity(item.quantity, item.article),
+                unit: item.unit || lead.quantityUnit || "шт"
+            };
+        });
 
     if (structured.length > 0) return structured;
 
@@ -118,9 +129,11 @@ function buildOrderFromMail(lead) {
             .filter((p) => !isPayloadArticleNoise(p.article))
             .map((p) => ({
                 brand: mainBrand,
+                name: p.name || null,
                 desc: p.name || null,
                 item_number: p.article,
-                quantity: null
+                quantity: null,
+                unit: lead.quantityUnit || null
             }));
     }
 
@@ -129,43 +142,36 @@ function buildOrderFromMail(lead) {
             .filter((a) => !isPayloadArticleNoise(a))
             .map((a) => ({
                 brand: mainBrand,
+                name: nameByArticle.get(normalizeArticleCode(a || "").toLowerCase()) || null,
                 desc: null,
                 item_number: a,
-                quantity: null
+                quantity: null,
+                unit: lead.quantityUnit || null
             }));
     }
 
     return [];
 }
 
-const DOCUMENT_EXTENSIONS = new Set(["pdf", "xlsx", "xls", "docx", "doc", "csv", "txt", "rtf", "odt", "ods", "pptx", "ppt", "zip", "rar", "7z"]);
-
-function isDocumentAttachment(filename) {
-    const ext = String(filename || "").split(".").pop().toLowerCase();
-    return DOCUMENT_EXTENSIONS.has(ext);
-}
-
 function buildAttachmentsForPayload(message, baseUrl = "", attachmentToken = "") {
-    const allFiles = message.attachmentFiles || message.attachments || [];
-    const files = allFiles.filter((item) => {
-        const filename = typeof item === "string" ? item : (item.filename || item.name || "");
-        return isDocumentAttachment(filename);
-    });
+    const files = message.attachmentFiles || message.attachments || [];
     const messageKey = message.messageKey || message.id || "";
     const tokenSuffix = attachmentToken ? `?token=${encodeURIComponent(attachmentToken)}` : "";
     return files.map((item) => {
         const filename = typeof item === "string" ? item : (item.filename || item.name || "");
+        if (!filename) return null;
         const safeName = typeof item === "string" ? item : (item.safeName || filename);
         const relPath = safeName
             ? `/api/attachments/${encodeURIComponent(messageKey)}/${encodeURIComponent(safeName)}`
             : null;
         return {
             filename,
+            attachment_type: classifyAttachmentKind(typeof item === "string" ? { filename: item } : item),
             content_type: typeof item === "string" ? null : (item.contentType || null),
             size: typeof item === "string" ? null : (item.size || null),
             download_url: relPath ? `${baseUrl}${relPath}${tokenSuffix}` : null
         };
-    });
+    }).filter(Boolean);
 }
 
 export function buildSiderusCrmPayload(project, message, baseUrl = "", attachmentToken = "") {
@@ -173,6 +179,9 @@ export function buildSiderusCrmPayload(project, message, baseUrl = "", attachmen
     const sender = analysis.sender || {};
     const lead = analysis.lead || {};
     const crm = analysis.crm || {};
+    const schema = analysis.emailSchema || {};
+    const schemaText = schema.body?.text || {};
+    const schemaSignature = schema.signature || {};
 
     return {
         // Required fields (n8n contract)
@@ -187,12 +196,28 @@ export function buildSiderusCrmPayload(project, message, baseUrl = "", attachmen
 
         // Extended fields
         sender_email: sender.email || message.from || null,
+        recipient: message.to || null,
+        copy: message.cc || null,
         mailbox: message.mailbox || project.mailbox || null,
+        first_name: schemaSignature.firstName ?? sender.firstName ?? null,
+        last_name: schemaSignature.lastName ?? sender.lastName ?? null,
+        patronymic: schemaSignature.patronymic ?? sender.patronymic ?? null,
         position: sender.position || null,
         city_phone: sender.cityPhone || null,
+        phone_extension: sender.phoneExt || null,
+        mobile_phone: sender.mobilePhone || null,
         website: sender.website || null,
         kpp: sender.kpp || null,
         ogrn: sender.ogrn || null,
+        okved: sender.okved || schemaSignature.company?.okved || null,
+        okved_title: sender.okvedTitle || schemaSignature.company?.okvedTitle || null,
+        edo_operators: schemaSignature.edoOperators || sender.edoOperators || [],
+        confidentiality: Boolean(schemaSignature.confidentiality ?? sender.confidentiality),
+        is_multibrand: schemaText.multiBrand ?? lead.multiBrand ?? null,
+        purchase_and_payment_terms: schemaText.purchaseAndPaymentTerms ?? lead.purchaseAndPaymentTerms ?? [],
+        wants_in_stock: schemaText.wantsInStock ?? lead.wantsInStock ?? null,
+        stock_preference: schemaText.stockPreference ?? lead.stockPreference ?? null,
+        signature_brands: schemaSignature.postscriptBrands ?? lead.signatureBrands ?? [],
         classification: analysis.classification?.label || null,
         request_type: lead.requestType || null,
         detected_brands: lead.detectedBrands || [],

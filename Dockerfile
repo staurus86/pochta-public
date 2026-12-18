@@ -22,6 +22,12 @@ RUN npm install \
 
 COPY . .
 
+# The Railway volume mounts at /app/data and shadows data/ at runtime.
+# Keep bootstrap catalogs outside the volume so empty volumes seed correctly.
+RUN mkdir -p /app/seed \
+  && cp /app/data/brand-catalog.json /app/seed/brand-catalog.json \
+  && cp /app/data/nomenclature-dictionary.json /app/seed/nomenclature-dictionary.json
+
 ENV PORT=3000
 ENV DATA_DIR=./data
 

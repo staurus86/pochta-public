@@ -29,6 +29,7 @@ const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".bmp", ".web
 const INN_PATTERN = /\b\d{10,12}\b/g;
 const KPP_PATTERN = /\b\d{9}\b/g;
 const OGRN_PATTERN = /\b\d{13,15}\b/g;
+const OKVED_LABELED_PATTERN = /(?:ОКВЭД(?:\s*2)?|Общероссийский\s+классификатор[^.\n]{0,80}|Основной\s+вид\s+деятельности|Вид\s+деятельности)[^\d\n]{0,25}(\d{2}(?:\.\d{1,2}){1,3})[ \t:—–-]*([^\n]{0,160})/gi;
 const ARTICLE_PATTERN = /\b([A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9./:_-]{2,})\b/gi;
 const UNIT_PATTERN = /^(шт|штук[аи]?|ед|ед\.|pcs|pc|компл|к-т|set|м|кг|л|уп|рул|бух)$/i;
 const OFFICE_XML_ARTICLE_NOISE_PATTERNS = [
@@ -130,6 +131,7 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
       detectedInn: [],
       detectedKpp: [],
       detectedOgrn: [],
+      detectedOkved: [],
       lineItems: [],
       fieldCoverage: {
         hasArticles: false,
@@ -257,6 +259,7 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
       })();
       result.detectedKpp = uniqueMatches(extractedText, KPP_PATTERN);
       result.detectedOgrn = uniqueMatches(extractedText, OGRN_PATTERN).filter((value) => value.length === 13 || value.length === 15);
+      result.detectedOkved = extractOkvedEntries(extractedText);
       // For tabular files: extract from full text (no row limit) — xlsx can have 400+ positions
       // For non-tabular: use truncated text to avoid processing noise from unstructured docs
       // Requisites files never have product line items — skip entirely
@@ -309,6 +312,27 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
 
 function sanitizeFilename(filename) {
   return String(filename || "").replace(/[<>:"/\\|?*]/g, "_");
+}
+
+export function extractOkvedEntries(text) {
+  const source = String(text || "");
+  if (!source) return [];
+  const entries = [];
+  const seen = new Set();
+  OKVED_LABELED_PATTERN.lastIndex = 0;
+  let match;
+  while ((match = OKVED_LABELED_PATTERN.exec(source)) !== null) {
+    const code = String(match[1] || "").replace(/\s+/g, "");
+    if (!code) continue;
+    const title = String(match[2] || "").replace(/^[\s:—–-]+/, "").replace(/\s+/g, " ").trim().slice(0, 200) || null;
+    const key = code.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ code, title });
+    if (entries.length >= 10) break;
+  }
+  OKVED_LABELED_PATTERN.lastIndex = 0;
+  return entries;
 }
 
 // Patterns that identify company registration/requisites documents (DOC/DOCX).

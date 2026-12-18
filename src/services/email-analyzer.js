@@ -10,6 +10,7 @@ import { isLlmExtractEnabled, llmExtract, mergeLlmExtraction, buildRulesFoundSum
 import { applyRequestTypeFallback } from "./request-type-rules.js";
 import { reconcileMissingForProcessing } from "./field-enums.js";
 import { annotateQualityGate } from "./quality-gate.js";
+import { attachEmailSchema, parseAddressList } from "./email-schema-extractor.js";
 import {
     isHtmlWordMetadata, isFilenameLike, isDateTime, isRefrigerantCode,
     isInnLike, isHtmlStructureToken, isSizeTriple, isHoursRange, isPhoneFragment,
@@ -752,8 +753,9 @@ export function analyzeEmail(project, payload) {
   }
 
   // Mass request flag: CC >= 2 external addresses or CC with different domain
-  const rawCc = (payload.cc || []).map((a) => String(a).toLowerCase().trim());
-  const rawToRecipients = (payload.toRecipients || []).map((a) => String(a).toLowerCase().trim());
+  const addressEmails = (value) => parseAddressList(value).map((a) => String(a.email || a.name || "").toLowerCase().trim()).filter(Boolean);
+  const rawCc = addressEmails(payload.cc ?? payload.copy ?? payload.copyRecipients);
+  const rawToRecipients = addressEmails(payload.to ?? payload.toRecipients ?? payload.recipients);
   const externalCc = rawCc.filter((a) => !isOwnCompanyData("email", a) && a !== fromEmail);
   const externalTo = rawToRecipients.filter((a) => !isOwnCompanyData("email", a) && a !== fromEmail);
   const fromDomain = fromEmail.split("@")[1] || "";
@@ -2187,6 +2189,34 @@ export function analyzeEmail(project, payload) {
   // J4: idempotent post-processing (request-type fallback, missing-enum,
   // quality gate). Runs on sync path so /reanalyze also gets them.
   // analyzeEmailAsync re-runs them after LLM merge — safe, all three are idempotent.
+  const schemaBodyText = [primaryBody, signature].filter(Boolean).join("\n\n") || body;
+  let postscriptBrands = [];
+  try {
+    const noteSource = [signature, schemaBodyText].filter(Boolean).join("\n");
+    const markerMatch = BRAND_CAPABILITY_MARKER.exec(noteSource);
+    const brandNoteText = markerMatch ? noteSource.slice(markerMatch.index) : (signature || "");
+    if (brandNoteText.trim()) {
+      postscriptBrands = detectionKb.filterOwnBrands(detectionKb.detectBrands(stripImageAltTextChain(brandNoteText), []));
+    }
+  } catch (_) { /* KB optional in tests */ }
+  const schemaContext = {
+    subject,
+    bodyText: schemaBodyText,
+    signature: signature || "",
+    fromRaw: rawFrom,
+    fromName: fromName || "",
+    fromEmail: fromEmail || "",
+    to: payload.to ?? payload.toRecipients ?? payload.recipients ?? null,
+    cc: payload.cc ?? payload.copy ?? payload.copyRecipients ?? null,
+    attachmentFiles: Array.isArray(payload.attachmentFiles) ? payload.attachmentFiles : attachments,
+    postscriptBrands
+  };
+  Object.defineProperty(result, "_emailSchemaContext", {
+    value: schemaContext,
+    enumerable: false,
+    writable: true,
+    configurable: true
+  });
   applyPostProcessing(result);
 
   return result;
@@ -2201,6 +2231,9 @@ export function applyPostProcessing(analysis) {
   applyRequestTypeFallback(analysis);
   reconcileMissingForProcessing(analysis);
   annotateQualityGate(analysis);
+  if (analysis && analysis._emailSchemaContext) {
+    attachEmailSchema(analysis, analysis._emailSchemaContext);
+  }
 }
 
 /**
@@ -2464,6 +2497,14 @@ function applyCompanyDirectoryHints(sender, fromEmail) {
     sender.inn = normalizeInn(directoryEntry.inn);
     sender.sources.inn = "company_directory";
   }
+  if (!sender.okved && directoryEntry.okved) {
+    sender.okved = String(directoryEntry.okved).trim();
+    sender.sources.okved = "company_directory";
+  }
+  if (!sender.okvedTitle && directoryEntry.okved_title) {
+    sender.okvedTitle = String(directoryEntry.okved_title).trim();
+    sender.sources.okvedTitle = "company_directory";
+  }
   if (!sender.position && directoryEntry.contact_position) {
     sender.position = directoryEntry.contact_position;
     sender.sources.position = "company_directory";
@@ -2479,6 +2520,7 @@ function mergeAttachmentRequisites(sender, attachmentAnalysis) {
   const allInn = [...new Set(files.flatMap((file) => file.detectedInn || []))].filter((inn) => !isOwnInn(inn));
   const allKpp = [...new Set(files.flatMap((file) => file.detectedKpp || []))];
   const allOgrn = [...new Set(files.flatMap((file) => file.detectedOgrn || []))];
+  const allOkved = files.flatMap((file) => file.detectedOkved || []).filter((entry) => entry?.code);
 
   if (!sender.sources) sender.sources = {};
   if (!sender.inn && allInn.length >= 1) {
@@ -2494,6 +2536,14 @@ function mergeAttachmentRequisites(sender, attachmentAnalysis) {
   if (!sender.ogrn && allOgrn.length === 1) {
     sender.ogrn = allOgrn[0];
     sender.sources.ogrn = "attachment";
+  }
+  if (!sender.okved && allOkved.length >= 1) {
+    const uniqueCodes = [...new Set(allOkved.map((entry) => entry.code))];
+    if (uniqueCodes.length === 1) {
+      sender.okved = allOkved[0].code;
+      sender.okvedTitle = allOkved[0].title || null;
+      sender.sources.okved = "attachment";
+    }
   }
   // Extract company name from requisite attachments (those with INN/KPP are authoritative)
   const requisiteFile = files.find((file) => (file.detectedInn || []).length > 0 && file.preview);
