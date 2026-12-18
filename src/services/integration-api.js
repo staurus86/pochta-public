@@ -1,3 +1,5 @@
+import { classifyAttachmentKind } from "./email-schema-extractor.js";
+
 export { isIntegrationAuthorized } from "./integration-clients.js";
 
 const INTEGRATION_QUERY_PRESETS = {
@@ -57,6 +59,13 @@ export function normalizeIntegrationMessage(project, message, options = {}) {
   const baseUrl = String(options.baseUrl || "").trim();
   const attachmentToken = String(options.attachmentToken || "").trim();
   const tokenSuffix = attachmentToken ? `?token=${encodeURIComponent(attachmentToken)}` : "";
+  const attachmentMetaByKey = new Map();
+  for (const file of analysis.attachmentAnalysis?.files || []) {
+    for (const key of [file?.filename, file?.safeName]) {
+      const normalized = String(key || "").trim().toLowerCase();
+      if (normalized) attachmentMetaByKey.set(normalized, file);
+    }
+  }
 
   return {
     project_id: project.id,
@@ -95,25 +104,36 @@ export function normalizeIntegrationMessage(project, message, options = {}) {
       note: exportState?.note || null
     },
     error: message.error || null,
-    attachments: (message.attachmentFiles || message.attachments || []).map((item) => {
-      if (typeof item === "string") {
-        return {
-          filename: item,
-          download_url: `${baseUrl}/api/attachments/${encodeURIComponent(messageKey)}/${encodeURIComponent(item)}${tokenSuffix}`
-        };
-      }
-
+    attachments: (message.attachmentFiles || message.attachments || []).map((rawItem) => {
+      const item = typeof rawItem === "string" ? { filename: rawItem } : rawItem;
       const filename = item.filename || item.name || "";
       const safeName = item.safeName || filename;
-      return {
+      const meta = attachmentMetaByKey.get(String(safeName).toLowerCase()) || attachmentMetaByKey.get(String(filename).toLowerCase()) || {};
+      const kind = classifyAttachmentKind({
+        ...meta,
+        ...item,
         filename,
-        content_type: item.contentType || null,
-        size: item.size || null,
+        category: item.category || meta.category || ""
+      });
+      const out = {
+        filename,
+        attachment_type: kind,
+        content_type: item.contentType || meta.contentType || null,
+        size: item.size ?? meta.size ?? null,
         safe_name: item.safeName || null,
         download_url: safeName
           ? `${baseUrl}/api/attachments/${encodeURIComponent(messageKey)}/${encodeURIComponent(safeName)}${tokenSuffix}`
           : null
       };
+      if (kind === "requisites") {
+        const inn = [...new Set((meta.detectedInn || item.detectedInn || []).map(String).filter(Boolean))];
+        const kpp = [...new Set((meta.detectedKpp || item.detectedKpp || []).map(String).filter(Boolean))];
+        const okved = (meta.detectedOkved || item.detectedOkved || [])
+          .map((entry) => typeof entry === "string" ? { code: entry, title: null } : { code: entry?.code || null, title: entry?.title || null })
+          .filter((entry) => entry.code);
+        if (inn.length || kpp.length || okved.length) out.requisites = { inn, kpp, okved };
+      }
+      return out;
     }),
     classification: {
       label: classification.label || null,
@@ -161,6 +181,8 @@ export function normalizeIntegrationMessage(project, message, options = {}) {
         source: item.source || null
       })),
       purchase_and_payment_terms: lead.purchaseAndPaymentTerms || [],
+      payment_terms: lead.paymentTerms || [],
+      purchase_terms: lead.purchaseTerms || [],
       wants_in_stock: lead.wantsInStock ?? null,
       stock_preference: lead.stockPreference ?? null,
       signature_brands: lead.signatureBrands || [],

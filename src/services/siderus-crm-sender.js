@@ -1,6 +1,6 @@
 import https from "node:https";
 import { normalizeArticleCode } from "./article-normalizer.js";
-import { classifyAttachmentKind } from "./email-schema-extractor.js";
+import { classifyAttachmentKind, parseAddressList } from "./email-schema-extractor.js";
 
 // n8n test server uses a cert not in Node's bundle; scoped agent for webhook calls only.
 const insecureAgent = new https.Agent({ rejectUnauthorized: false });
@@ -153,24 +153,57 @@ function buildOrderFromMail(lead) {
     return [];
 }
 
+function uniquePayloadStrings(values) {
+    return [...new Set((Array.isArray(values) ? values : []).map((value) => String(value || "").trim()).filter(Boolean))];
+}
+
 function buildAttachmentsForPayload(message, baseUrl = "", attachmentToken = "") {
     const files = message.attachmentFiles || message.attachments || [];
+    const analysisFiles = message.analysis?.attachmentAnalysis?.files || [];
+    const analysisMeta = new Map();
+    for (const file of analysisFiles) {
+        for (const key of [file?.filename, file?.safeName]) {
+            const normalized = String(key || "").trim().toLowerCase();
+            if (normalized) analysisMeta.set(normalized, file);
+        }
+    }
     const messageKey = message.messageKey || message.id || "";
     const tokenSuffix = attachmentToken ? `?token=${encodeURIComponent(attachmentToken)}` : "";
     return files.map((item) => {
-        const filename = typeof item === "string" ? item : (item.filename || item.name || "");
+        const raw = typeof item === "string" ? { filename: item } : (item || {});
+        const filename = raw.filename || raw.name || "";
         if (!filename) return null;
-        const safeName = typeof item === "string" ? item : (item.safeName || filename);
-        const relPath = safeName
-            ? `/api/attachments/${encodeURIComponent(messageKey)}/${encodeURIComponent(safeName)}`
-            : null;
-        return {
+        const safeName = raw.safeName || filename;
+        const meta = analysisMeta.get(String(safeName).toLowerCase()) || analysisMeta.get(String(filename).toLowerCase()) || {};
+        const merged = {
+            ...meta,
+            ...raw,
             filename,
-            attachment_type: classifyAttachmentKind(typeof item === "string" ? { filename: item } : item),
-            content_type: typeof item === "string" ? null : (item.contentType || null),
-            size: typeof item === "string" ? null : (item.size || null),
-            download_url: relPath ? `${baseUrl}${relPath}${tokenSuffix}` : null
+            safeName,
+            contentType: raw.contentType || meta.contentType || null,
+            size: raw.size ?? meta.size ?? null
         };
+        const kind = classifyAttachmentKind({
+            ...merged,
+            category: raw.category || meta.category || ""
+        });
+        const relPath = `/api/attachments/${encodeURIComponent(messageKey)}/${encodeURIComponent(safeName)}`;
+        const result = {
+            filename,
+            attachment_type: kind,
+            content_type: merged.contentType || null,
+            size: merged.size ?? null,
+            download_url: `${baseUrl}${relPath}${tokenSuffix}`
+        };
+        if (kind === "requisites") {
+            const inn = uniquePayloadStrings(meta.detectedInn || raw.detectedInn || []);
+            const kpp = uniquePayloadStrings(meta.detectedKpp || raw.detectedKpp || []);
+            const okved = (Array.isArray(meta.detectedOkved) ? meta.detectedOkved : (Array.isArray(raw.detectedOkved) ? raw.detectedOkved : []))
+                .map((entry) => typeof entry === "string" ? { code: entry, title: null } : { code: entry?.code || null, title: entry?.title || null })
+                .filter((entry) => entry.code);
+            if (inn.length || kpp.length || okved.length) result.requisites = { inn, kpp, okved };
+        }
+        return result;
     }).filter(Boolean);
 }
 
@@ -198,6 +231,8 @@ export function buildSiderusCrmPayload(project, message, baseUrl = "", attachmen
         sender_email: sender.email || message.from || null,
         recipient: message.to || null,
         copy: message.cc || null,
+        recipients: parseAddressList(message.to ?? schema.envelope?.to),
+        copy_recipients: parseAddressList(message.cc ?? schema.envelope?.cc),
         mailbox: message.mailbox || project.mailbox || null,
         first_name: schemaSignature.firstName ?? sender.firstName ?? null,
         last_name: schemaSignature.lastName ?? sender.lastName ?? null,
@@ -215,6 +250,8 @@ export function buildSiderusCrmPayload(project, message, baseUrl = "", attachmen
         confidentiality: Boolean(schemaSignature.confidentiality ?? sender.confidentiality),
         is_multibrand: schemaText.multiBrand ?? lead.multiBrand ?? null,
         purchase_and_payment_terms: schemaText.purchaseAndPaymentTerms ?? lead.purchaseAndPaymentTerms ?? [],
+        payment_terms: schemaText.paymentTerms ?? lead.paymentTerms ?? [],
+        purchase_terms: schemaText.purchaseTerms ?? lead.purchaseTerms ?? [],
         wants_in_stock: schemaText.wantsInStock ?? lead.wantsInStock ?? null,
         stock_preference: schemaText.stockPreference ?? lead.stockPreference ?? null,
         signature_brands: schemaSignature.postscriptBrands ?? lead.signatureBrands ?? [],

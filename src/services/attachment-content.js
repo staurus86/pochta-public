@@ -29,7 +29,9 @@ const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".gif", ".bmp", ".web
 const INN_PATTERN = /\b\d{10,12}\b/g;
 const KPP_PATTERN = /\b\d{9}\b/g;
 const OGRN_PATTERN = /\b\d{13,15}\b/g;
-const OKVED_LABELED_PATTERN = /(?:ОКВЭД(?:\s*2)?|Общероссийский\s+классификатор[^.\n]{0,80}|Основной\s+вид\s+деятельности|Вид\s+деятельности)[^\d\n]{0,25}(\d{2}(?:\.\d{1,2}){1,3})[ \t:—–-]*([^\n]{0,160})/gi;
+const OKVED_LABEL_RE = /(?:ОКВЭД(?:\s*2)?|Общероссийский\s+классификатор[^.\n]{0,80}|Основной\s+вид\s+деятельности|Вид\s+деятельности|Код\s+(?:по\s+)?ОКВЭД)/i;
+const OKVED_CODE_RE = /(?:^|[\s:№#—–-])(\d{2}(?:\.\d{1,3}){1,2})(?=$|[\s:;.,—–-])/;
+const REQUISITES_LABEL_RE = /^(?:ИНН|КПП|ОГРН|ОГРНИП|ОКПО|ОКАТО|БИК|р\/с|к\/с|расч[её]тный|корр|адрес|тел|телефон|банк|юридическ|фактическ)/i;
 const ARTICLE_PATTERN = /\b([A-ZА-ЯЁ0-9][A-ZА-ЯЁ0-9./:_-]{2,})\b/gi;
 const UNIT_PATTERN = /^(шт|штук[аи]?|ед|ед\.|pcs|pc|компл|к-т|set|м|кг|л|уп|рул|бух)$/i;
 const OFFICE_XML_ARTICLE_NOISE_PATTERNS = [
@@ -317,28 +319,104 @@ function sanitizeFilename(filename) {
 export function extractOkvedEntries(text) {
   const source = String(text || "");
   if (!source) return [];
+  const lines = source.split(/\r?\n/).map((line) => line.replace(/[\t\u00a0]+/g, " ").replace(/\s+/g, " ").trim());
   const entries = [];
   const seen = new Set();
-  OKVED_LABELED_PATTERN.lastIndex = 0;
-  let match;
-  while ((match = OKVED_LABELED_PATTERN.exec(source)) !== null) {
-    const code = String(match[1] || "").replace(/\s+/g, "");
-    if (!code) continue;
-    const title = String(match[2] || "").replace(/^[\s:—–-]+/, "").replace(/\s+/g, " ").trim().slice(0, 200) || null;
+  const cleanTitle = (value) => {
+    let title = String(value || "").replace(/^[\s:;,—–-]+/, "").replace(/\s+/g, " ").trim();
+    // Cut a requisites block that happens to follow the OKVED title on the same line.
+    title = title.replace(/(?:^|\s+)(?:ИНН|КПП|ОГРН|ОГРНИП|ОКПО|ОКАТО|БИК|р\/с|к\/с|адрес|тел\.?|телефон)(?![А-Яа-яЁёA-Za-z]).*$/i, "").trim();
+    title = title.replace(/^[\s:;,—–-]+|[\s:;,.\-–—]+$/g, "").trim();
+    if (title.length < 4 || !/[A-Za-zА-Яа-яЁё]{2}/.test(title) || OKVED_LABEL_RE.test(title) && title.length < 15) return null;
+    return title.slice(0, 220);
+  };
+  const addEntry = (rawCode, rawTitle) => {
+    const code = String(rawCode || "").replace(/\s+/g, "");
+    if (!/^\d{2}(?:\.\d{1,3}){1,2}$/.test(code)) return;
     const key = code.toLowerCase();
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return;
     seen.add(key);
-    entries.push({ code, title });
-    if (entries.length >= 10) break;
+    entries.push({ code, title: cleanTitle(rawTitle) });
+  };
+  const findCode = (line) => {
+    const match = OKVED_CODE_RE.exec(line);
+    if (!match) return null;
+    return { code: match[1], rest: line.slice(match.index + match[0].length) };
+  };
+
+  for (let i = 0; i < lines.length && entries.length < 10; i += 1) {
+    const line = lines[i];
+    if (!line) continue;
+    const label = OKVED_LABEL_RE.exec(line);
+    if (!label) continue;
+    let after = line.slice(label.index + label[0].length);
+    let codeMatch = findCode(after);
+    let codeLineIndex = i;
+    if (!codeMatch) {
+      // Label may be on its own line (table cell) with the code on a following line.
+      for (let j = i + 1; j < Math.min(lines.length, i + 4); j += 1) {
+        const candidate = lines[j];
+        if (!candidate) continue;
+        if (OKVED_LABEL_RE.test(candidate) && j !== i) break;
+        codeMatch = findCode(candidate);
+        if (codeMatch) {
+          after = candidate;
+          codeLineIndex = j;
+          break;
+        }
+        if (!REQUISITES_LABEL_RE.test(candidate) && codeLineIndex !== i && j > i + 1) break;
+      }
+    }
+    if (!codeMatch) {
+      // Possible table block: OKVED heading followed by code/title rows.
+      let foundRow = false;
+      for (let j = i + 1; j < Math.min(lines.length, i + 8) && entries.length < 10; j += 1) {
+        const row = lines[j];
+        if (!row) continue;
+        if (OKVED_LABEL_RE.test(row)) break;
+        if (REQUISITES_LABEL_RE.test(row)) { if (foundRow) break; continue; }
+        const rowMatch = row.match(/^(\d{2}(?:\.\d{1,3}){1,2})(?:\s+|$)(.*)$/);
+        if (rowMatch) {
+          const title = rowMatch[2] || lines[j + 1] || "";
+          addEntry(rowMatch[1], title);
+          foundRow = true;
+        } else if (foundRow) break;
+      }
+      if (foundRow) continue;
+      continue;
+    }
+    let title = cleanTitle(codeMatch.rest);
+    if (!title) {
+      for (let j = codeLineIndex + 1; j < Math.min(lines.length, codeLineIndex + 4); j += 1) {
+        const candidate = lines[j];
+        if (!candidate) continue;
+        if (OKVED_LABEL_RE.test(candidate) || REQUISITES_LABEL_RE.test(candidate)) break;
+        if (findCode(candidate) || /^\d{2}(?:\.\d{1,3}){1,2}$/.test(candidate)) break;
+        const candidateTitle = cleanTitle(candidate);
+        if (candidateTitle) { title = candidateTitle; break; }
+      }
+    }
+    addEntry(codeMatch.code, title);
+    // Continue scanning rows for another OKVED under the same heading if they are bare code/title rows.
+    for (let j = codeLineIndex + 1; j < Math.min(lines.length, codeLineIndex + 5) && entries.length < 10; j += 1) {
+      const row = lines[j];
+      if (!row) continue;
+      if (OKVED_LABEL_RE.test(row)) break;
+      if (REQUISITES_LABEL_RE.test(row)) break;
+      const rowMatch = row.match(/^(\d{2}(?:\.\d{1,3}){1,2})(?:\s+|$)(.*)$/);
+      if (rowMatch && !findCode(lines[codeLineIndex] || "")?.code?.startsWith(rowMatch[1])) {
+        const rowTitle = rowMatch[2] || lines[j + 1] || "";
+        addEntry(rowMatch[1], rowTitle);
+      }
+    }
   }
-  OKVED_LABELED_PATTERN.lastIndex = 0;
   return entries;
 }
 
 // Patterns that identify company registration/requisites documents (DOC/DOCX).
 // These contain INN/KPP/OGRN/OKPO/bank details — never product lists.
 // Only sender fields (INN, company, email, name) should be extracted from them.
-const REQUISITES_FILENAME_RE = /реквиз|карточк|карт[аы]?(?:[-_ ]|$)|контрагент|(?:^|[-_ ])(ООО|ОАО|ЗАО|ПАО|ИП|ТОО|LLP|LLC|GmbH)(?:[-_ ]|$)|(?:^|[-_ ])ТК(?:[-_ ]|$)|card|details|банк/i;
+const REQUISITES_FILENAME_RE = /реквиз|карточк|карт[аы]?(?:[-_ ]|$)|контрагент|регистрационн|егрюл|выписк|свидетельств|(?:^|[-_ ])(ООО|ОАО|ЗАО|ПАО|ИП|ТОО|LLP|LLC|GmbH)(?:[-_ ]|$)|(?:^|[-_ ])ТК(?:[-_ ]|$)|card|details|банк|requisites|company.?card/i;
 
 // XLSX/XLS files that are product request sheets — articles, brands, quantities expected
 const PRODUCT_REQUEST_FILENAME_RE = /запрос|заявк[аи]|потребност|тз\b|т\.з\.|техзадан|техническое\s*задание|заказ[^_\w]|заказ$|specification|спецификац/i;
@@ -348,7 +426,7 @@ function categorizeAttachment(filename, ext, contentType) {
   // DOC/DOCX requisites files: company cards, registration details, bank requisites
   if (REQUISITES_FILENAME_RE.test(filename) && [".doc", ".docx", ".pdf"].includes(ext)) return "requisites";
   // Any file with explicit requisites/banking keywords
-  if (/реквиз|карточк|контрагент|банк|details/i.test(lower)) return "requisites";
+  if (/реквиз|карточк|контрагент|банк|details|requisites/i.test(lower)) return "requisites";
   if (/сч[её]т|invoice/i.test(lower)) return "invoice";
   // XLSX/XLS product request files — always use full tabular extraction
   if (PRODUCT_REQUEST_FILENAME_RE.test(filename) && [".xlsx", ".xls", ".csv", ".tsv"].includes(ext)) return "product_request";
@@ -359,6 +437,7 @@ function categorizeAttachment(filename, ext, contentType) {
   if (OOXML_EXTENSIONS.has(ext)) return "office_document";
   if (PHASE3_EXTENSIONS.has(ext)) return "phase3_document";
   if ((contentType || "").startsWith("image/")) return "image";
+  if ((contentType || "").startsWith("video/") || /\.(?:mp4|m4v|mov|avi|mkv|webm|3gp|wmv|flv|mpe?g)$/i.test(filename)) return "video";
   return "other";
 }
 

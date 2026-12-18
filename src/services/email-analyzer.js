@@ -10,7 +10,7 @@ import { isLlmExtractEnabled, llmExtract, mergeLlmExtraction, buildRulesFoundSum
 import { applyRequestTypeFallback } from "./request-type-rules.js";
 import { reconcileMissingForProcessing } from "./field-enums.js";
 import { annotateQualityGate } from "./quality-gate.js";
-import { attachEmailSchema, parseAddressList } from "./email-schema-extractor.js";
+import { attachEmailSchema, parseAddressList, getPostscriptBrandText } from "./email-schema-extractor.js";
 import {
     isHtmlWordMetadata, isFilenameLike, isDateTime, isRefrigerantCode,
     isInnLike, isHtmlStructureToken, isSizeTriple, isHoursRange, isPhoneFragment,
@@ -2192,9 +2192,7 @@ export function analyzeEmail(project, payload) {
   const schemaBodyText = [primaryBody, signature].filter(Boolean).join("\n\n") || body;
   let postscriptBrands = [];
   try {
-    const noteSource = [signature, schemaBodyText].filter(Boolean).join("\n");
-    const markerMatch = BRAND_CAPABILITY_MARKER.exec(noteSource);
-    const brandNoteText = markerMatch ? noteSource.slice(markerMatch.index) : (signature || "");
+    const brandNoteText = getPostscriptBrandText(signature || "", schemaBodyText);
     if (brandNoteText.trim()) {
       postscriptBrands = detectionKb.filterOwnBrands(detectionKb.detectBrands(stripImageAltTextChain(brandNoteText), []));
     }
