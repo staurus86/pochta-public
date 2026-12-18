@@ -2194,7 +2194,7 @@ export function analyzeEmail(project, payload) {
   try {
     const brandNoteText = getPostscriptBrandText(signature || "", schemaBodyText);
     if (brandNoteText.trim()) {
-      postscriptBrands = detectionKb.filterOwnBrands(detectionKb.detectBrands(stripImageAltTextChain(brandNoteText), []));
+      postscriptBrands = detectionKb.filterOwnBrands(detectionKb.detectBrands(stripImageAltTextChain(brandNoteText), [], { preserveSignatureBrandList: true }));
     }
   } catch (_) { /* KB optional in tests */ }
   const schemaContext = {

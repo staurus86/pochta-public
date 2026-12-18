@@ -1804,11 +1804,15 @@ class DetectionKnowledgeBase {
     };
   }
 
-  detectBrands(text, projectBrands = []) {
+  detectBrands(text, projectBrands = [], options = {}) {
+    // The PDF schema explicitly extracts the informational postscript brand list
+    // ("Бренды, по которым мы работаем..."). Callers that need that list preserve
+    // it instead of stripping the signature capability block.
+    const preserveSignatureBrandList = options?.preserveSignatureBrandList === true;
     // Strip "Бренды, по которым мы работаем..." capability list from signatures —
     // Siderus employee signatures contain a catalog of 70+ brands that gets re-quoted
     // in every reply/forward and pollutes detection with hundreds of bogus brands.
-    const cleaned = stripBrandCapabilityListText(text);
+    const cleaned = preserveSignatureBrandList ? String(text || "") : stripBrandCapabilityListText(text);
     const dealted = stripImageAltTextChain(cleaned);
     // Strip email addresses before brand detection to prevent alias matches inside local parts
     // e.g. "epson" alias must not match "recepson@mail.ru"
@@ -1924,6 +1928,7 @@ class DetectionKnowledgeBase {
       }
     }
 
+    if (preserveSignatureBrandList) return combined;
     if (combined.length < 10) return combined;
 
     // Build brand→aliases map for position-based cluster filter
