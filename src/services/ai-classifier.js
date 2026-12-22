@@ -41,6 +41,17 @@ export function getAiConfig() {
     };
 }
 
+// DeepSeek flash enables hidden reasoning by default; its tokens count toward
+// max_tokens. The classifier's 300-token cap would otherwise be consumed before
+// the JSON label is emitted. Disable thinking only for DeepSeek endpoints.
+function isDeepSeekEndpoint(baseUrl) {
+    try {
+        return new URL(baseUrl).hostname.toLowerCase().endsWith("deepseek.com");
+    } catch {
+        return false;
+    }
+}
+
 const SYSTEM_PROMPT = `Ты — классификатор входящих писем для B2B дистрибьютора промышленного оборудования (Siderus / Коловрат). Распредели письмо РОВНО в одну из четырёх категорий.
 
 КАТЕГОРИИ:
@@ -121,6 +132,7 @@ export async function aiClassify({ subject, body, fromEmail, attachments = [] })
                 model,
                 max_tokens: 300,
                 temperature: 0,
+                ...(isDeepSeekEndpoint(baseUrl) ? { thinking: { type: "disabled" } } : {}),
                 response_format: { type: "json_object" },
                 messages: [
                     { role: "system", content: SYSTEM_PROMPT },
