@@ -136,6 +136,12 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
       extractedChars: 0,
       category: categorizeAttachment(filename, ext, contentType),
       preview: null,
+      extractionParser: null,
+      ocrUsed: false,
+      ocrError: null,
+      ocrConfidence: null,
+      ocrLines: 0,
+      ocrRows: 0,
       detectedArticles: [],
       detectedBrands: [],
       detectedInn: [],
@@ -215,6 +221,9 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
       let extractionParser = null;
       let ocrUsed = false;
       let ocrError = null;
+      let ocrConfidence = null;
+      let ocrLines = 0;
+      let ocrRows = 0;
 
       if (TEXT_EXTENSIONS.has(ext)) {
         extractedText = extractTextFromPlainBuffer(buffer);
@@ -224,6 +233,9 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
         extractionParser = pdfResult.parser || null;
         ocrUsed = Boolean(pdfResult.ocrUsed);
         ocrError = pdfResult.ocrError || null;
+        ocrConfidence = pdfResult.ocrConfidence ?? null;
+        ocrLines = pdfResult.ocrLines ?? 0;
+        ocrRows = pdfResult.ocrRows ?? 0;
         if (!extractedText && pdfResult.needsOcr) {
           result.reason = pdfResult.ocrError && !String(pdfResult.ocrError).startsWith("ocr_unavailable")
             ? "ocr_failed_scan_pdf"
@@ -239,6 +251,9 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
         extractionParser = imageResult.parser || null;
         ocrUsed = Boolean(imageResult.ocr_used);
         ocrError = imageResult.error || null;
+        ocrConfidence = imageResult.ocr_confidence ?? null;
+        ocrLines = imageResult.ocr_lines ?? 0;
+        ocrRows = imageResult.ocr_rows ?? 0;
         if (!imageResult.ok) {
           result.reason = String(imageResult.error || "").startsWith("ocr_unavailable")
             ? "ocr_unavailable_image"
@@ -257,6 +272,9 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
 
       result.extractionParser = extractionParser;
       result.ocrUsed = ocrUsed;
+      result.ocrConfidence = ocrConfidence;
+      result.ocrLines = ocrLines;
+      result.ocrRows = ocrRows;
       if (ocrError) result.ocrError = ocrError;
       const isTabular = TEXT_EXTENSIONS.has(ext) ? false
         : (ext === ".xlsx" || ext === ".csv" || ext === ".tsv" || result.category === "product_request" || result.category === "specification");
@@ -504,7 +522,10 @@ function extractTextFromPdf(filePath, buffer) {
       preview: String(pyResult.text || "").slice(0, 200),
       parser: pyResult.parser || "python",
       ocrUsed: Boolean(pyResult.ocr_used),
-      ocrError: pyResult.ocr_error || null
+      ocrError: pyResult.ocr_error || null,
+      ocrConfidence: pyResult.ocr_confidence ?? null,
+      ocrLines: pyResult.ocr_lines ?? 0,
+      ocrRows: pyResult.ocr_rows ?? 0
     };
   }
 
