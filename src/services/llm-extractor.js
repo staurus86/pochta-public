@@ -48,9 +48,9 @@ export function getLlmExtractConfig() {
 }
 
 // DeepSeek's flash model spends the max_tokens budget on hidden reasoning by
-// default. With the extractor's 1600-token cap this leaves empty or truncated
-// JSON. Disable thinking for DeepSeek; other OpenAI-compatible providers keep
-// their existing request shape.
+// default. With small token caps this leaves empty or truncated JSON. Disable
+// thinking for DeepSeek and give long item lists enough output budget; other
+// OpenAI-compatible providers keep their existing request shape.
 function isDeepSeekEndpoint(baseUrl) {
     try {
         return new URL(baseUrl).hostname.toLowerCase().endsWith("deepseek.com");
@@ -251,7 +251,7 @@ export async function llmExtract({ subject, body, fromEmail, attachmentText = ""
             },
             body: JSON.stringify({
                 model,
-                max_tokens: 1600,
+                max_tokens: isDeepSeekEndpoint(baseUrl) ? 4096 : 1600,
                 temperature: 0,
                 ...(isDeepSeekEndpoint(baseUrl) ? { thinking: { type: "disabled" } } : {}),
                 messages: [
