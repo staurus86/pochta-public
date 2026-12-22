@@ -55,6 +55,31 @@ test("FIO gate: meaningful first+last name passes; placeholder, URL, company and
   assert.equal(single.ok, false);
 });
 
+test("FIO gate failure also drives intakeFlow.requiresReview and reviewReason", () => {
+  const analysis = {
+    classification: { label: "Клиент", confidence: 0.9, signals: { matchedRules: [] } },
+    sender: { fullName: "Не определено", firstName: "", lastName: "", sources: {} },
+    lead: {
+      articles: ["A1"], lineItems: [{ article: "A1", descriptionRu: "Насос", quantity: 1 }],
+      detectedBrands: [], productNames: [], sources: {}
+    },
+    crm: { needsClarification: false, isExistingCompany: false, curatorMop: "x", curatorMoz: "y" },
+    llmExtraction: { requestType: "quotation" },
+    routing: { folder: "Inbox", direction: "incoming", isOutgoing: false, isOwnAddress: false },
+    intakeFlow: { flags: [] }
+  };
+  applyPostProcessing(analysis);
+  assert.equal(analysis.qualityGate.ok, false);
+  assert.ok(analysis.qualityGate.errors.includes("fio_not_person"));
+  assert.equal(analysis.intakeFlow.requiresReview, true);
+  // High recognition risk has priority in reviewReason; the failed gate is
+  // still recorded as a separate flag and drives requiresReview on its own
+  // when risk is medium (57 such messages in the archive).
+  assert.ok(["high_risk", "quality_gate"].includes(analysis.intakeFlow.reviewReason));
+  assert.ok(analysis.intakeFlow.flags.includes("quality_gate"));
+  assert.equal(analysis.intakeFlow.createRequestInCrm, false);
+});
+
 test("quality gate: duplicate real article codes are a warning, not a block", () => {
   const analysis = gateAnalysis({
     lead: {

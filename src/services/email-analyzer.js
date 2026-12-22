@@ -2404,13 +2404,21 @@ function rebuildIntakeFlowAfterPostProcessing(analysis) {
   hydrateRecognitionSummary(lead, sender);
   hydrateRecognitionDiagnostics(lead, sender, analysis.attachmentAnalysis, analysis.classification);
   hydrateRecognitionDecision(lead, sender, analysis.attachmentAnalysis, analysis.classification);
+  refreshIntakeFlow(analysis);
+}
+
+function refreshIntakeFlow(analysis) {
+  const lead = analysis?.lead || {};
+  const sender = analysis?.sender || {};
+  if (!analysis?.classification) return;
   const priorFlags = Array.isArray(analysis.intakeFlow?.flags) ? analysis.intakeFlow.flags : [];
   const routing = analysis.routing || {};
   analysis.intakeFlow = buildIntakeFlow(analysis.classification.label, analysis.crm || {}, lead, {
     isMassRequest: priorFlags.includes("mass_request"),
     sender,
     internalSender: Boolean(analysis.classification?.signals?.internalSender || routing.isOwnAddress),
-    outgoing: Boolean(analysis.classification?.signals?.outgoing || routing.isOutgoing)
+    outgoing: Boolean(analysis.classification?.signals?.outgoing || routing.isOutgoing),
+    qualityGate: analysis.qualityGate
   });
 }
 
@@ -2431,6 +2439,10 @@ export function applyPostProcessing(analysis) {
     attachEmailSchema(analysis, analysis._emailSchemaContext);
   }
   annotateQualityGate(analysis);
+  // The final gate can fail after schema hydration (e.g. FIO). Refresh only
+  // the intake flow with that verdict so requiresReview/reviewReason agree
+  // with pipelineStatus and CRM readiness without re-sanitizing brands.
+  refreshIntakeFlow(analysis);
 }
 
 /**
@@ -4595,14 +4607,17 @@ function buildIntakeFlow(classification, crm, lead, meta = {}) {
   const requiresReview = blockingConflicts.length > 0
     || (isClient && (diagnostics.completenessScore ?? 100) < 20);
 
-  // Quality gate — additional review triggers for clients only
+  // Quality gate — additional review triggers for clients only. The explicit
+  // gate verdict (FIO, product signal, etc.) is authoritative after it has
+  // been attached; the old heuristic remains for the first pass before gate.
   let qualityGateTriggered = false;
   let qualityGateReason = null;
+  const explicitGateFailed = Boolean(meta.qualityGate && meta.qualityGate.ok === false);
   if (isClient && !requiresReview) {
     const sender = meta.sender || {};
     const hasNoRequisites = !sender.companyName && !sender.inn;
     const hasVeryLowConfidence = (lead.confidence ?? 1) < 0.5;
-    if (hasNoRequisites && hasVeryLowConfidence) {
+    if (explicitGateFailed || (hasNoRequisites && hasVeryLowConfidence)) {
       qualityGateTriggered = true;
       qualityGateReason = "quality_gate";
     }
