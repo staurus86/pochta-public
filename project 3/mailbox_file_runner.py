@@ -7,6 +7,7 @@ import sys
 import imaplib
 import email
 import html as html_module
+from html.parser import HTMLParser
 import base64
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -15,28 +16,107 @@ from email.header import decode_header
 MAX_ATTACHMENT_SIZE = int(os.environ.get("PROJECT3_MAX_ATTACHMENT_BYTES", str(24 * 1024 * 1024)))  # 24MB default
 
 
-def strip_html(text: str) -> str:
-    """Thorough HTML stripping: removes style/script blocks, MJML artifacts,
-    decodes HTML entities, collapses whitespace."""
-    if not re.search(r"<[a-zA-Z]", text):
-        return text
-    # Remove style and script blocks entirely
+class _HTMLTextExtractor(HTMLParser):
+    """Extract visible text without inserting spaces inside split words."""
+
+    SKIP_TAGS = {"script", "style", "head", "title", "template", "svg", "noscript", "xml"}
+    BLOCK_TAGS = {
+        "p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "hr",
+        "table", "ul", "ol", "section", "article", "header", "footer", "address", "center",
+        "form", "fieldset", "figcaption", "figure", "dl", "dt", "dd",
+    }
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.skip_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if tag == "br":
+            self.parts.append("\n")
+        elif tag in ("td", "th"):
+            self.parts.append("\t")
+        elif tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        tag = tag.lower()
+        if self.skip_depth or tag in self.SKIP_TAGS:
+            return
+        if tag == "br":
+            self.parts.append("\n")
+        elif tag in ("td", "th"):
+            self.parts.append("\t")
+        elif tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS:
+            if self.skip_depth:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth:
+            return
+        if tag in self.BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip_depth and data:
+            self.parts.append(data)
+
+    def handle_comment(self, data):
+        pass
+
+    def handle_decl(self, decl):
+        pass
+
+    def unknown_decl(self, data):
+        pass
+
+
+def _strip_html_legacy(text: str) -> str:
     text = re.sub(r"<style[^>]*>[\s\S]*?</style>", " ", text, flags=re.IGNORECASE)
     text = re.sub(r"<script[^>]*>[\s\S]*?</script>", " ", text, flags=re.IGNORECASE)
-    # Convert <br> to newline
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
-    # Convert block-closing tags to newline
     text = re.sub(r"</(?:p|div|tr|li|h[1-6])>", "\n", text, flags=re.IGNORECASE)
-    # Remove all remaining HTML tags
     text = re.sub(r"<[^>]+>", " ", text)
-    # Decode HTML entities (&nbsp; &amp; &#123; etc.)
     text = html_module.unescape(text)
-    # Remove MJML/CSS artifacts
     text = re.sub(r"mj-[\w-]+", " ", text, flags=re.IGNORECASE)
-    # Collapse whitespace
+    return text
+
+
+def _normalize_html_text(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\xa0", " ").replace("\u00ad", "").replace("\u200b", "").replace("\ufeff", "")
     text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
+
+
+def strip_html(text: str) -> str:
+    """Convert email HTML to readable plain text.
+
+    HTMLParser keeps words split by inline tags together, ignores comments,
+    styles, scripts and hidden technical blocks, decodes all entities and adds
+    line breaks only for block tags / <br>.
+    """
+    if not text or not re.search(r"<[a-zA-Z!]", text):
+        return text or ""
+    try:
+        extractor = _HTMLTextExtractor()
+        extractor.feed(text)
+        extractor.close()
+        return _normalize_html_text("".join(extractor.parts))
+    except Exception:
+        return _normalize_html_text(_strip_html_legacy(text))
 
 
 def parse_accounts(file_path: Path):
@@ -76,11 +156,70 @@ def decode_value(raw_value):
     return result
 
 
+def _decode_part_text(part) -> str:
+    """Decode a MIME text part using its declared charset, then safe fallbacks."""
+    try:
+        raw = part.get_payload(decode=True)
+    except Exception:
+        return ""
+    if raw is None:
+        payload = part.get_payload()
+        return payload if isinstance(payload, str) else ""
+    if isinstance(raw, str):
+        return raw
+    declared = part.get_content_charset()
+    seen = set()
+    for encoding in [declared, "utf-8", "windows-1251", "koi8-r"]:
+        if not encoding:
+            continue
+        key = encoding.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            return raw.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode(declared or "utf-8", errors="replace")
+
+
+_HTML_QUESTION_RUN_RE = re.compile(r"\?{3,}")
+
+
+def _body_corruption_score(text: str):
+    """Compare alternatives: replacement chars first, then literal ??? runs."""
+    text = text or ""
+    runs = _HTML_QUESTION_RUN_RE.findall(text)
+    return (text.count("\ufffd"), len(runs), sum(len(run) for run in runs))
+
+
+def _choose_body(plain_candidates, html_candidates) -> str:
+    """Prefer plain text unless the HTML alternative is materially cleaner.
+
+    Some emails carry a corrupted text/plain part (literal ASCII '?' bytes)
+    while the parallel text/html alternative is intact.  A normal plain text
+    with isolated question marks wins ties and stays the default, preserving
+    the old behaviour for healthy mail.
+    """
+    plain = [text.strip() for text in plain_candidates if text and text.strip()]
+    html = [text.strip() for text in html_candidates if text and text.strip()]
+    if not plain:
+        return html[0] if html else ""
+    if not html:
+        return plain[0]
+    plain_text, html_text = plain[0], html[0]
+    if _body_corruption_score(html_text) < _body_corruption_score(plain_text):
+        return html_text
+    return plain_text
+
+
 def extract_body_and_attachments(message):
     body = ""
     attachments = []
     attachment_data = []
     forwarded_body = ""
+    plain_candidates = []
+    html_candidates = []
 
     if message.is_multipart():
         for part in message.walk():
@@ -136,21 +275,22 @@ def extract_body_and_attachments(message):
                 continue
 
             if content_type == "text/plain" and "attachment" not in disposition.lower() and not filename:
-                try:
-                    body = part.get_payload(decode=True).decode(part.get_content_charset() or "utf-8", errors="ignore")
-                except Exception:
-                    pass
-            elif content_type == "text/html" and not body and not filename:
-                try:
-                    html = part.get_payload(decode=True).decode(part.get_content_charset() or "utf-8", errors="ignore")
-                    body = strip_html(html)
-                except Exception:
-                    pass
+                text = _decode_part_text(part)
+                if text.strip():
+                    plain_candidates.append(text)
+            elif content_type == "text/html" and "attachment" not in disposition.lower() and not filename:
+                text = strip_html(_decode_part_text(part))
+                if text.strip():
+                    html_candidates.append(text)
     else:
-        try:
-            body = message.get_payload(decode=True).decode(message.get_content_charset() or "utf-8", errors="ignore")
-        except Exception:
-            body = ""
+        raw_text = _decode_part_text(message)
+        if message.get_content_type() == "text/html":
+            body = strip_html(raw_text)
+        else:
+            body = raw_text
+
+    if not body:
+        body = _choose_body(plain_candidates, html_candidates)
 
     # Append forwarded body if main body is short or empty
     if forwarded_body:
