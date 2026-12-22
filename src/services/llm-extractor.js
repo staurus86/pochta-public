@@ -226,68 +226,168 @@ R21. company_name — сохраняй ВЛОЖЕННЫЕ кавычки дос�
  * @param {object} [params.rulesFound] — already-found data from rules engine (to compute gaps)
  * @returns {Promise<object|null>}
  */
-export async function llmExtract({ subject, body, fromEmail, attachmentText = "", rulesFound = {} }) {
-    if (!isLlmExtractEnabled()) return null;
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function llmUsageMeta(usage = {}) {
+    return {
+        promptTokens: usage.prompt_tokens ?? null,
+        completionTokens: usage.completion_tokens ?? null,
+        totalTokens: usage.total_tokens ?? null,
+        reasoningTokens: usage.completion_tokens_details?.reasoning_tokens ?? null
+    };
+}
+
+/**
+ * Same public contract as llmExtract (returns parsed JSON or null), but also
+ * exposes diagnostic metadata: finish_reason, HTTP status, attempts, usage and
+ * the structured failure reason. analyzeEmailAsync persists that metadata into
+ * analysis.llmExtraction so the next backlog retry can explain what happened.
+ */
+export async function llmExtractWithDiagnostics({ subject, body, fromEmail, attachmentText = "", rulesFound = {} }) {
+    const c = cfg();
+    const meta = {
+        status: "not_called",
+        failureReason: null,
+        finishReason: null,
+        httpStatus: null,
+        attempts: 0,
+        model: c.model,
+        usage: null
+    };
+    if (!(c.enabled && c.apiKey.length > 0)) {
+        return { data: null, meta: { ...meta, status: "disabled", failureReason: "disabled" } };
+    }
 
     const emailContent = [
         `От: ${fromEmail}`,
         `Тема: ${subject}`,
         "",
-        body.slice(0, 3500),
-        attachmentText ? `\n[Текст из вложений]:\n${attachmentText.slice(0, 1500)}` : ""
+        String(body || "").slice(0, 3500),
+        attachmentText ? `\n[Текст из вложений]:\n${String(attachmentText).slice(0, 1500)}` : ""
     ].filter(Boolean).join("\n");
 
-    const { apiKey, baseUrl, model, timeoutMs } = cfg();
-
-    try {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        meta.attempts = attempt;
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), timeoutMs);
+        const timeout = setTimeout(() => controller.abort(), c.timeoutMs);
+        try {
+            const response = await fetch(`${c.baseUrl}/chat/completions`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Authorization": `Bearer ${c.apiKey}`
+                },
+                body: JSON.stringify({
+                    model: c.model,
+                    max_tokens: isDeepSeekEndpoint(c.baseUrl) ? 4096 : 1600,
+                    temperature: 0,
+                    ...(isDeepSeekEndpoint(c.baseUrl) ? { thinking: { type: "disabled" } } : {}),
+                    messages: [
+                        { role: "system", content: SYSTEM_PROMPT },
+                        { role: "user", content: buildUserPrompt(emailContent, rulesFound) }
+                    ]
+                }),
+                signal: controller.signal
+            });
 
-        const response = await fetch(`${baseUrl}/chat/completions`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "Authorization": `Bearer ${apiKey}`
-            },
-            body: JSON.stringify({
-                model,
-                max_tokens: isDeepSeekEndpoint(baseUrl) ? 4096 : 1600,
-                temperature: 0,
-                ...(isDeepSeekEndpoint(baseUrl) ? { thinking: { type: "disabled" } } : {}),
-                messages: [
-                    { role: "system", content: SYSTEM_PROMPT },
-                    { role: "user", content: buildUserPrompt(emailContent, rulesFound) }
-                ]
-            }),
-            signal: controller.signal
-        });
+            meta.httpStatus = response.status;
+            if (!response.ok) {
+                const errorText = await response.text().catch(() => "");
+                meta.status = "http_error";
+                meta.failureReason = `http_${response.status}`;
+                console.warn(`LLM extraction HTTP ${response.status}: ${errorText.slice(0, 200)}`);
+                if (attempt < 2 && (response.status === 429 || response.status >= 500)) {
+                    await sleep(300);
+                    continue;
+                }
+                return { data: null, meta };
+            }
 
-        clearTimeout(timeout);
+            let data;
+            try {
+                data = await response.json();
+            } catch {
+                meta.status = "invalid_response";
+                meta.failureReason = "invalid_response_json";
+                if (attempt < 2) { await sleep(250); continue; }
+                return { data: null, meta };
+            }
+            const choice = data.choices?.[0] || {};
+            const text = String(choice.message?.content || "");
+            meta.finishReason = choice.finish_reason || null;
+            meta.usage = llmUsageMeta(data.usage || {});
+            const retryableRetry = () => {
+                if (attempt < 2) return true;
+                return false;
+            };
 
-        if (!response.ok) {
-            const errorText = await response.text().catch(() => "");
-            console.warn(`LLM extraction HTTP ${response.status}: ${errorText.slice(0, 200)}`);
-            return null;
+            if (choice.finish_reason === "length") {
+                meta.status = "truncated";
+                meta.failureReason = "finish_reason_length";
+                console.warn(`LLM extraction: finish_reason=length (attempt ${attempt})`);
+                if (retryableRetry()) { await sleep(250); continue; }
+                return { data: null, meta };
+            }
+            if (!text.trim()) {
+                meta.status = "empty_response";
+                meta.failureReason = "empty_content";
+                console.warn(`LLM extraction: empty content (finish_reason=${choice.finish_reason || "null"}, attempt ${attempt})`);
+                if (retryableRetry()) { await sleep(250); continue; }
+                return { data: null, meta };
+            }
+            const jsonMatch = text.match(/\{[\s\S]*\}/);
+            if (!jsonMatch) {
+                meta.status = "no_json";
+                meta.failureReason = "no_json";
+                console.warn(`LLM extraction: no JSON in response (attempt ${attempt})`);
+                if (retryableRetry()) { await sleep(250); continue; }
+                return { data: null, meta };
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(jsonMatch[0]);
+            } catch (error) {
+                meta.status = "invalid_json";
+                meta.failureReason = "invalid_json";
+                meta.parseError = String(error.message || "").slice(0, 200);
+                console.warn(`LLM extraction: invalid JSON (attempt ${attempt})`);
+                if (retryableRetry()) { await sleep(250); continue; }
+                return { data: null, meta };
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                meta.status = "invalid_json";
+                meta.failureReason = "json_not_object";
+                if (retryableRetry()) { await sleep(250); continue; }
+                return { data: null, meta };
+            }
+            meta.status = "ok";
+            meta.failureReason = null;
+            return { data: parsed, meta };
+        } catch (error) {
+            if (error.name === "AbortError") {
+                meta.status = "timeout";
+                meta.failureReason = "timeout";
+                console.warn(`LLM extraction timed out (attempt ${attempt})`);
+            } else {
+                meta.status = "network_error";
+                meta.failureReason = "network_error";
+                meta.error = String(error.message || "").slice(0, 200);
+                console.warn(`LLM extraction error (attempt ${attempt}):`, error.message);
+            }
+            if (attempt < 2) { await sleep(250); continue; }
+            return { data: null, meta };
+        } finally {
+            clearTimeout(timeout);
         }
-
-        const data = await response.json();
-        const text = data.choices?.[0]?.message?.content || "";
-
-        const jsonMatch = text.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) {
-            console.warn("LLM extraction: no JSON in response");
-            return null;
-        }
-
-        return JSON.parse(jsonMatch[0]);
-    } catch (error) {
-        if (error.name === "AbortError") {
-            console.warn("LLM extraction timed out");
-        } else {
-            console.warn("LLM extraction error:", error.message);
-        }
-        return null;
     }
+    return { data: null, meta };
+}
+
+export async function llmExtract(params) {
+    const { data } = await llmExtractWithDiagnostics(params);
+    return data;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +403,7 @@ export async function llmExtract({ subject, body, fromEmail, attachmentText = ""
  * @param {string} [messageKey] — for suggestion logging
  * @returns {object} mutated result
  */
-export function mergeLlmExtraction(result, llmData, messageKey = "") {
+export function mergeLlmExtraction(result, llmData, messageKey = "", llmMeta = null) {
     if (!llmData) return result;
 
     // --- Merge articles -------------------------------------------------------
@@ -455,7 +555,11 @@ export function mergeLlmExtraction(result, llmData, messageKey = "") {
         isUrgent: Boolean(llmData.is_urgent),
         missingForProcessing: filteredMissing,
         newArticlesAdded: newLineItems.length,
-        detectionGapsCount: Array.isArray(llmData.detection_gaps) ? llmData.detection_gaps.length : 0
+        detectionGapsCount: Array.isArray(llmData.detection_gaps) ? llmData.detection_gaps.length : 0,
+        finishReason: llmMeta?.finishReason ?? null,
+        attempts: llmMeta?.attempts ?? null,
+        usage: llmMeta?.usage ?? null,
+        failureReason: null
     };
 
     // --- Persist LLM result to durable cache (survives reanalysis) -----------

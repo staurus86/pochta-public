@@ -46,6 +46,8 @@ export const NEGATIVE_STOPWORDS = new Set([
     "standard", "custom", "special",
     "set", "kit", "pack", "package", "box",
     "price", "cost", "sum",
+    // Common English tokens that were extracted from PDF/catalog text as if they were brands
+    "during", "dimensions", "must", "inn", "etc",
     // noise letters-only placeholders
     "n", "m", "x", "y", "z",
 ]);

@@ -7,6 +7,7 @@ import { analyzeEmail, analyzeEmailAsync, applyPostProcessing } from "./services
 import { isAiEnabled, getAiConfig } from "./services/ai-classifier.js";
 import { getLlmExtractConfig, isLlmExtractEnabled } from "./services/llm-extractor.js";
 import { getCrmConfig, syncProjectToCrm } from "./services/crm-sync.js";
+import { crmBlockReason, isMessageReadyForCrm } from "./services/crm-readiness.js";
 import { normalizeBackgroundRole, shouldRunScheduler, shouldRunWebhooks } from "./services/background-role.js";
 import { HttpError, parseJsonBody, resolveJsonBodyLimit } from "./services/http-json.js";
 import { resolveIdempotencyKey } from "./services/idempotency.js";
@@ -223,6 +224,8 @@ setInterval(() => {
             to: msg.to || "",
             cc: msg.cc || "",
             subject: msg.subject || "",
+            folder: msg.folder ?? msg.folderName ?? msg.analysis?.routing?.folder ?? "",
+            direction: msg.direction ?? msg.analysis?.routing?.direction ?? "",
             body,
             attachments: (msg.attachmentFiles || msg.attachments || []).map((a) => typeof a === "string" ? a : a.filename || a.name || ""),
             attachmentFiles: (msg.attachmentFiles || []).map((a) => typeof a === "string" ? { filename: a } : a)
@@ -261,6 +264,9 @@ function computePipelineStatus(analysis) {
         // J4: quality gate blocks ready_for_crm if data is incomplete/dirty
         const gate = analysis.qualityGate;
         if (gate && gate.ok === false) return "review";
+        // Never auto-sync Sent/own-address messages or high-risk classifications.
+        if (analysis.routing?.isOutgoing || analysis.routing?.isOwnAddress) return "review";
+        if (analysis.lead?.recognitionDiagnostics?.riskLevel === "high") return "review";
         return "ready_for_crm";
     }
     if (analysis.crm?.needsClarification) return "needs_clarification";
@@ -572,6 +578,8 @@ async function finalizeProjectRun(job, project, run) {
               to: msg.to || "",
               cc: msg.cc || "",
               subject: msg.subject || "",
+              folder: msg.folder ?? msg.folderName ?? msg.analysis?.routing?.folder ?? "",
+              direction: msg.direction ?? msg.analysis?.routing?.direction ?? "",
               body,
               attachments: (msg.attachmentFiles || msg.attachments || []).map((a) => typeof a === "string" ? a : a.filename || a.name || ""),
               attachmentFiles: (msg.attachmentFiles || []).map((a) => typeof a === "string" ? { filename: a } : a)
@@ -1322,6 +1330,8 @@ async function handleApi(req, res, url) {
               to: msg.to || "",
               cc: msg.cc || "",
               subject: msg.subject || "",
+              folder: msg.folder ?? msg.folderName ?? msg.analysis?.routing?.folder ?? "",
+              direction: msg.direction ?? msg.analysis?.routing?.direction ?? "",
               body,
               attachments: (msg.attachmentFiles || msg.attachments || []).map((a) => typeof a === "string" ? a : a.filename || a.name || ""),
               attachmentFiles: (msg.attachmentFiles || []).map((a) => typeof a === "string" ? { filename: a } : a)
@@ -1539,6 +1549,8 @@ async function handleApi(req, res, url) {
               to: msg.to || "",
               cc: msg.cc || "",
               subject: msg.subject || "",
+              folder: msg.folder ?? msg.folderName ?? msg.analysis?.routing?.folder ?? "",
+              direction: msg.direction ?? msg.analysis?.routing?.direction ?? "",
               body,
               attachments: (msg.attachmentFiles || msg.attachments || []).map((a) => typeof a === "string" ? a : a.filename || a.name || ""),
               attachmentFiles: (msg.attachmentFiles || []).map((a) => typeof a === "string" ? { filename: a } : a)
@@ -1561,14 +1573,7 @@ async function handleApi(req, res, url) {
             msg.brand = (newAnalysis.detectedBrands || [])[0] || null;
             const wasManuallyChanged = (msg.auditLog || []).some((e) => e.action === "status_change");
             if (!wasManuallyChanged) {
-              const label = newAnalysis.classification?.label;
-              msg.pipelineStatus = label === "СПАМ"
-                ? "ignored_spam"
-                : label === "Клиент"
-                  ? "ready_for_crm"
-                  : newAnalysis.crm?.needsClarification
-                    ? "needs_clarification"
-                    : "review";
+              msg.pipelineStatus = computePipelineStatus(newAnalysis);
             }
             job.progress.processed++;
           } catch {
@@ -1599,7 +1604,7 @@ async function handleApi(req, res, url) {
             msg.analysis.classification.label = "Клиент";
             msg.analysis.classification.llmReclassified = true;
             msg.analysis.classification.llmRequestType = rt;
-            msg.pipelineStatus = msg.analysis.crm?.needsClarification ? "needs_clarification" : "ready_for_crm";
+            msg.pipelineStatus = computePipelineStatus(msg.analysis);
             retroclassified++;
           } else if (rt === "vendor_offer") {
             msg.analysis.classification.label = "Поставщик услуг";
@@ -1909,8 +1914,11 @@ async function handleApi(req, res, url) {
     const messageKey = decodeURIComponent(crmSendMatch[2]);
     const message = (project.recentMessages || []).find((m) => (m.messageKey || m.id) === messageKey);
     if (!message) return sendJson(res, 404, { error: "Message not found." });
-    if (message.pipelineStatus !== "ready_for_crm") {
-      return sendJson(res, 400, { error: "Message is not ready_for_crm." });
+    if (!isMessageReadyForCrm(message)) {
+      return sendJson(res, 400, {
+        error: "Message is not ready_for_crm.",
+        reason: crmBlockReason(message)
+      });
     }
     try {
       const payload = siderusCrmSender.buildPayload(project, message);
@@ -1957,7 +1965,7 @@ async function handleApi(req, res, url) {
     const reqBody = await parseRequestJson(req).catch(() => ({}));
     const force = Boolean(reqBody?.force);
     const limitN = reqBody?.limit ? Math.max(1, Math.min(500, Number(reqBody.limit))) : null;
-    const eligible = (project.recentMessages || []).filter((m) => m.pipelineStatus === "ready_for_crm");
+    const eligible = (project.recentMessages || []).filter(isMessageReadyForCrm);
     const candidates = force ? eligible : eligible.filter((m) => !m.integrationExports?.["siderus-crm"]);
     const toSend = limitN ? candidates.slice(0, limitN) : candidates;
     let sent = 0, skipped = eligible.length - candidates.length, failed = 0;

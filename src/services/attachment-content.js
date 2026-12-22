@@ -8,13 +8,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ATTACHMENTS_ROOT = path.resolve(__dirname, "../../data/attachments");
 const PYTHON_ATTACHMENT_HELPER = path.resolve(__dirname, "../../scripts/extract_attachment_text.py");
 
+function envPositiveInt(name, fallback) {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
 const DEFAULT_LIMITS = {
-  maxFiles: 8,
-  maxFileBytes: 8 * 1024 * 1024,
-  maxTotalBytes: 20 * 1024 * 1024,
+  maxFiles: envPositiveInt("ATTACHMENT_MAX_FILES", 12),
+  maxFileBytes: envPositiveInt("ATTACHMENT_MAX_FILE_BYTES", 24 * 1024 * 1024),
+  maxTotalBytes: envPositiveInt("ATTACHMENT_MAX_TOTAL_BYTES", 64 * 1024 * 1024),
   maxExtractedCharsPerFile: 12000,
   maxCombinedChars: 24000,
-  maxBudgetMs: 1500
+  maxBudgetMs: envPositiveInt("ATTACHMENT_MAX_BUDGET_MS", 12000)
 };
 
 const TEXT_EXTENSIONS = new Set([
@@ -113,7 +118,10 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
 
   for (const attachment of attachmentFiles || []) {
     const filename = attachment?.filename || attachment?.name || "";
-    const safeName = attachment?.safeName || sanitizeFilename(filename);
+    // An explicit null safeName means "parser did not save this file"; do not
+    // fall back to a guessed filename or the missing file will be mislabelled.
+    const hasExplicitSafeName = attachment && Object.prototype.hasOwnProperty.call(attachment, "safeName");
+    const safeName = hasExplicitSafeName ? attachment.safeName : sanitizeFilename(filename);
     const contentType = attachment?.contentType || "";
     const size = Number(attachment?.size || 0);
     const ext = path.extname(filename || safeName || "").toLowerCase();
@@ -171,22 +179,29 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
       continue;
     }
 
-    if (IMAGE_EXTENSIONS.has(ext)) {
+    const isImageAttachment = IMAGE_EXTENSIONS.has(ext);
+    if (isImageAttachment && !isImageOcrAvailable()) {
       result.reason = "ocr_unavailable_image";
       files.push(result);
       skippedCount += 1;
       continue;
     }
 
-    if (!TEXT_EXTENSIONS.has(ext) && !PDF_EXTENSIONS.has(ext) && !OOXML_EXTENSIONS.has(ext) && !PHASE3_EXTENSIONS.has(ext)) {
+    if (!TEXT_EXTENSIONS.has(ext) && !PDF_EXTENSIONS.has(ext) && !OOXML_EXTENSIONS.has(ext) && !PHASE3_EXTENSIONS.has(ext) && !isImageAttachment) {
       result.reason = "unsupported_format";
       files.push(result);
       skippedCount += 1;
       continue;
     }
 
-    const filePath = safeName ? path.join(ATTACHMENTS_ROOT, messageKey, safeName) : null;
-    if (!filePath || !existsSync(filePath)) {
+    if (!safeName) {
+      result.reason = attachment.skipReason ? `not_saved:${attachment.skipReason}` : "not_saved_attachment";
+      files.push(result);
+      skippedCount += 1;
+      continue;
+    }
+    const filePath = path.join(ATTACHMENTS_ROOT, messageKey, safeName);
+    if (!existsSync(filePath)) {
       result.reason = "missing_on_disk";
       files.push(result);
       skippedCount += 1;
@@ -197,25 +212,52 @@ export function analyzeStoredAttachments(messageKey, attachmentFiles = [], optio
       const buffer = readFileSync(filePath);
       totalBytes += buffer.length;
       let extractedText = "";
+      let extractionParser = null;
+      let ocrUsed = false;
+      let ocrError = null;
 
       if (TEXT_EXTENSIONS.has(ext)) {
         extractedText = extractTextFromPlainBuffer(buffer);
       } else if (PDF_EXTENSIONS.has(ext)) {
         const pdfResult = extractTextFromPdf(filePath, buffer);
         extractedText = pdfResult.text || "";
+        extractionParser = pdfResult.parser || null;
+        ocrUsed = Boolean(pdfResult.ocrUsed);
+        ocrError = pdfResult.ocrError || null;
         if (!extractedText && pdfResult.needsOcr) {
-          result.reason = "ocr_unavailable_scan_pdf";
+          result.reason = pdfResult.ocrError && !String(pdfResult.ocrError).startsWith("ocr_unavailable")
+            ? "ocr_failed_scan_pdf"
+            : "ocr_unavailable_scan_pdf";
           result.preview = pdfResult.preview || null;
+          result.ocrError = ocrError;
           files.push(result);
           skippedCount += 1;
           continue;
         }
+      } else if (IMAGE_EXTENSIONS.has(ext)) {
+        const imageResult = extractImageWithPython(filePath);
+        extractionParser = imageResult.parser || null;
+        ocrUsed = Boolean(imageResult.ocr_used);
+        ocrError = imageResult.error || null;
+        if (!imageResult.ok) {
+          result.reason = String(imageResult.error || "").startsWith("ocr_unavailable")
+            ? "ocr_unavailable_image"
+            : "ocr_failed_image";
+          result.ocrError = result.reason === "ocr_unavailable_image" ? null : ocrError;
+          files.push(result);
+          skippedCount += 1;
+          continue;
+        }
+        extractedText = imageResult.text || "";
       } else if (OOXML_EXTENSIONS.has(ext)) {
         extractedText = extractTextFromOfficeOpenXml(filePath, ext);
       } else if (PHASE3_EXTENSIONS.has(ext)) {
         extractedText = extractTextFromLegacyOfficeBuffer(buffer, ext);
       }
 
+      result.extractionParser = extractionParser;
+      result.ocrUsed = ocrUsed;
+      if (ocrError) result.ocrError = ocrError;
       const isTabular = TEXT_EXTENSIONS.has(ext) ? false
         : (ext === ".xlsx" || ext === ".csv" || ext === ".tsv" || result.category === "product_request" || result.category === "specification");
       const cleanedFullText = cleanupExtractedText(extractedText);
@@ -460,7 +502,9 @@ function extractTextFromPdf(filePath, buffer) {
       text: pyResult.text || "",
       needsOcr: Boolean(pyResult.needs_ocr),
       preview: String(pyResult.text || "").slice(0, 200),
-      parser: pyResult.parser || "python"
+      parser: pyResult.parser || "python",
+      ocrUsed: Boolean(pyResult.ocr_used),
+      ocrError: pyResult.ocr_error || null
     };
   }
 
@@ -469,14 +513,20 @@ function extractTextFromPdf(filePath, buffer) {
     text: fallbackText,
     needsOcr: false,
     preview: fallbackText.slice(0, 200),
-    parser: "legacy"
+    parser: "legacy",
+    ocrUsed: false,
+    ocrError: null
   };
+}
+
+function PythonAttachmentTimeoutMs() {
+  return envPositiveInt("ATTACHMENT_PYTHON_TIMEOUT_MS", 20000);
 }
 
 function extractPdfWithPython(filePath) {
   const result = spawnSync("python", [PYTHON_ATTACHMENT_HELPER, "pdf", filePath], {
     encoding: "utf8",
-    timeout: 4000
+    timeout: PythonAttachmentTimeoutMs()
   });
   if (result.status !== 0 || result.error) {
     return { ok: false, error: result.error?.message || result.stderr || result.stdout || "python_failed" };
@@ -485,6 +535,41 @@ function extractPdfWithPython(filePath) {
     return JSON.parse(String(result.stdout || "{}"));
   } catch {
     return { ok: false, error: "python_invalid_json" };
+  }
+}
+
+let imageOcrAvailableCache = null;
+
+function isImageOcrAvailable() {
+  if (imageOcrAvailableCache !== null) return imageOcrAvailableCache;
+  try {
+    const result = spawnSync("python", [PYTHON_ATTACHMENT_HELPER, "ocr-status"], {
+      encoding: "utf8",
+      timeout: 5000
+    });
+    const parsed = result.status === 0 ? JSON.parse(String(result.stdout || "{}")) : null;
+    imageOcrAvailableCache = Boolean(parsed?.ok && parsed?.pytesseract && parsed?.PIL && parsed?.tesseract);
+  } catch {
+    imageOcrAvailableCache = false;
+  }
+  return imageOcrAvailableCache;
+}
+
+function extractImageWithPython(filePath) {
+  const result = spawnSync("python", [PYTHON_ATTACHMENT_HELPER, "image", filePath], {
+    encoding: "utf8",
+    timeout: PythonAttachmentTimeoutMs()
+  });
+  if (result.error) {
+    return { ok: false, error: `ocr_error:${result.error.message}` };
+  }
+  if (result.status !== 0) {
+    return { ok: false, error: `ocr_error:${String(result.stderr || result.stdout || "python_failed").slice(0, 200)}` };
+  }
+  try {
+    return JSON.parse(String(result.stdout || "{}"));
+  } catch {
+    return { ok: false, error: "ocr_error:python_invalid_json" };
   }
 }
 

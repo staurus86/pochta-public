@@ -51,7 +51,8 @@ export async function runMailboxFileParser(project, rootDir, options = {}) {
     PROJECT3_DAYS: String(days),
     PROJECT3_MAX_EMAILS: String(maxEmails),
     PROJECT3_IMAP_HOST: imapHost,
-    PROJECT3_IMAP_PORT: imapPort
+    PROJECT3_IMAP_PORT: imapPort,
+    PROJECT3_MAX_ATTACHMENT_BYTES: process.env.PROJECT3_MAX_ATTACHMENT_BYTES || String(24 * 1024 * 1024)
   }, Number(options.timeoutMs || 900000), days);
 
   const payload = parsePayload(result.stdout) || { emails: [], accountCount: 0, fetchedEmailCount: 0, errorCount: 0 };
@@ -80,9 +81,24 @@ export async function runMailboxFileParser(project, rootDir, options = {}) {
             const safeName = att.filename.replace(/[<>:"/\\|?*]/g, "_");
             await writeFile(path.join(attDir, safeName), Buffer.from(att.base64, "base64"));
             attachmentFiles.push({ filename: att.filename, safeName, contentType: att.contentType, size: att.size });
-          } catch { /* skip failed save */ }
+          } catch (error) {
+            attachmentFiles.push({
+              filename: att.filename,
+              contentType: att.contentType || "",
+              size: att.size || 0,
+              safeName: null,
+              skipReason: "save_failed",
+              saveError: String(error?.message || error).slice(0, 200)
+            });
+          }
         } else {
-          attachmentFiles.push({ filename: att.filename, contentType: att.contentType || "", size: att.size || 0, safeName: null });
+          attachmentFiles.push({
+            filename: att.filename,
+            contentType: att.contentType || "",
+            size: att.size || 0,
+            safeName: null,
+            skipReason: att.captureError === "too_large" ? "over_attachment_limit" : (att.captureError || "not_captured")
+          });
         }
       }
     }
@@ -94,6 +110,8 @@ export async function runMailboxFileParser(project, rootDir, options = {}) {
       to: item.to || "",
       cc: item.cc || "",
       subject: item.subject,
+      folder: item.folder ?? item.mailboxFolder ?? item.folderName ?? "",
+      direction: item.direction ?? "",
       body: item.body || item.error,
       attachments: item.attachments || [],
       attachmentFiles
@@ -119,13 +137,7 @@ export async function runMailboxFileParser(project, rootDir, options = {}) {
 
     const pipelineStatus = item.error
       ? "fetch_error"
-      : analysis.classification.label === "СПАМ"
-        ? "ignored_spam"
-        : analysis.classification.label === "Клиент"
-          ? "ready_for_crm"
-          : analysis.crm?.needsClarification
-            ? "needs_clarification"
-            : "review";
+      : resolvePipelineStatus(null, analysis);
 
     analyzedEmails.push({
       id: randomUUID(),
@@ -262,6 +274,8 @@ export async function reprocessMailboxMessages(project, options = {}) {
         to: message.to || "",
         cc: message.cc || "",
         subject: message.subject,
+        folder: message.folder ?? message.folderName ?? message.analysis?.routing?.folder ?? "",
+        direction: message.direction ?? message.analysis?.routing?.direction ?? "",
         body: message.bodyPreview || "",
         attachments: message.attachments || [],
         attachmentFiles: message.attachmentFiles || []
@@ -388,7 +402,7 @@ function buildAnalysisProject(project) {
   };
 }
 
-function resolvePipelineStatus(error, analysis) {
+export function resolvePipelineStatus(error, analysis) {
   if (error) {
     return "fetch_error";
   }
@@ -402,6 +416,10 @@ function resolvePipelineStatus(error, analysis) {
   }
 
   if (analysis.classification.label === "Клиент") {
+    if (analysis.intakeFlow?.requiresReview || analysis.classification?.llmDowngraded) return "review";
+    if (analysis.qualityGate && analysis.qualityGate.ok === false) return "review";
+    if (analysis.routing?.isOutgoing || analysis.routing?.isOwnAddress) return "review";
+    if (analysis.lead?.recognitionDiagnostics?.riskLevel === "high") return "review";
     return "ready_for_crm";
   }
 

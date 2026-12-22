@@ -1,6 +1,7 @@
 import https from "node:https";
 import { normalizeArticleCode } from "./article-normalizer.js";
 import { classifyAttachmentKind, parseAddressList } from "./email-schema-extractor.js";
+import { isMessageReadyForCrm } from "./crm-readiness.js";
 
 // n8n test server uses a cert not in Node's bundle; scoped agent for webhook calls only.
 const insecureAgent = new https.Agent({ rejectUnauthorized: false });
@@ -289,7 +290,7 @@ export class SiderusCrmSender {
     async sendNewMessages(project, messages = []) {
         if (!this.isEnabled()) return;
 
-        const eligible = messages.filter((m) => m.pipelineStatus === "ready_for_crm");
+        const eligible = messages.filter(isMessageReadyForCrm);
         for (const message of eligible) {
             const key = message.messageKey || message.id || "unknown";
             try {

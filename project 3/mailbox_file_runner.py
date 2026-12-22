@@ -12,7 +12,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from email.header import decode_header
 
-MAX_ATTACHMENT_SIZE = 2 * 1024 * 1024  # 2MB per file
+MAX_ATTACHMENT_SIZE = int(os.environ.get("PROJECT3_MAX_ATTACHMENT_BYTES", str(24 * 1024 * 1024)))  # 24MB default
 
 
 def strip_html(text: str) -> str:
@@ -106,6 +106,7 @@ def extract_body_and_attachments(message):
                             "contentType": content_type,
                             "size": len(raw) if raw else 0,
                             "base64": None,
+                            "captureError": "too_large" if raw else "empty",
                         })
                 except Exception:
                     attachment_data.append({
@@ -113,6 +114,7 @@ def extract_body_and_attachments(message):
                         "contentType": content_type,
                         "size": 0,
                         "base64": None,
+                        "captureError": "decode_error",
                     })
 
             # Handle forwarded message (message/rfc822)

@@ -3,7 +3,7 @@ FROM node:25-bookworm-slim
 WORKDIR /app
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 python3-pip python3-venv \
+  && apt-get install -y --no-install-recommends python3 python3-pip python3-venv tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng \
   && ln -sf /usr/bin/python3 /usr/bin/python \
   && rm -rf /var/lib/apt/lists/*
 

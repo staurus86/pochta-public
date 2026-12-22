@@ -1,2 +1,5 @@
 gspread
 google-auth
+PyMuPDF
+pytesseract
+Pillow

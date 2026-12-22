@@ -864,7 +864,7 @@ runTest("skips oversized stored attachment by limit without breaking analysis", 
     subject: "Запрос",
     body: "См. вложение",
     attachments: ["big-spec.txt"],
-    attachmentFiles: [{ filename: "big-spec.txt", safeName: "big-spec.txt", size: 9 * 1024 * 1024, contentType: "text/plain" }]
+    attachmentFiles: [{ filename: "big-spec.txt", safeName: "big-spec.txt", size: 25 * 1024 * 1024, contentType: "text/plain" }]
   });
 
   assert.equal(result.attachmentAnalysis.meta.processedCount, 0);

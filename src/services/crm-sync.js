@@ -10,6 +10,7 @@
  */
 
 import { buildCrmPayload, buildCrmRequest, parseCrmResponse } from "./crm-adapters.js";
+import { isMessageReadyForCrm } from "./crm-readiness.js";
 
 const CRM_TIMEOUT_MS = Number(process.env.CRM_TIMEOUT_MS || 15000);
 
@@ -114,7 +115,7 @@ export async function syncProjectToCrm(project, store, normalizeMessage, options
 
   // Find unsynced ready_for_crm messages
   const candidates = (project.recentMessages || [])
-    .filter((m) => m.pipelineStatus === "ready_for_crm")
+    .filter(isMessageReadyForCrm)
     .filter((m) => {
       const exports = m.integrationExports || {};
       return !exports[consumerId]?.acknowledgedAt;

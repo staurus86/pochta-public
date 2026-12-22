@@ -1049,6 +1049,21 @@ class DetectionKnowledgeBase {
     return this.cache.rules;
   }
 
+  // Used by the brand audit in email-analyzer: confirm a detected brand exists
+  // in the nomenclature dictionary (case-insensitive, trimmed) instead of
+  // trusting every token that resembles a brand.
+  nomenclatureBrandExists(brand) {
+    const key = String(brand || "").trim().toLowerCase();
+    if (!key) return false;
+    try {
+      return Boolean(this.db.prepare(
+        "SELECT 1 AS found FROM nomenclature_dictionary WHERE lower(trim(brand)) = ? LIMIT 1"
+      ).get(key));
+    } catch {
+      return false;
+    }
+  }
+
   getBrandAliases() {
     if (!this.cache.brandAliases) {
       this.cache.brandAliases = this.db.prepare("SELECT * FROM brand_aliases WHERE is_active = 1 ORDER BY canonical_brand, alias").all();

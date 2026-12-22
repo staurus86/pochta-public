@@ -6,7 +6,7 @@ import { analyzeStoredAttachments } from "./attachment-content.js";
 import { matchCompanyInCrm } from "./crm-matcher.js";
 import { detectionKb } from "./detection-kb.js";
 import { hybridClassify, isAiEnabled, getAiConfig } from "./ai-classifier.js";
-import { isLlmExtractEnabled, llmExtract, mergeLlmExtraction, buildRulesFoundSummary, getLlmExtractConfig } from "./llm-extractor.js";
+import { isLlmExtractEnabled, llmExtractWithDiagnostics, mergeLlmExtraction, buildRulesFoundSummary, getLlmExtractConfig } from "./llm-extractor.js";
 import { applyRequestTypeFallback } from "./request-type-rules.js";
 import { reconcileMissingForProcessing } from "./field-enums.js";
 import { annotateQualityGate } from "./quality-gate.js";
@@ -894,20 +894,31 @@ export function analyzeEmail(project, payload) {
     }
   }
 
-  // Internal sender override — emails from own-domain mailboxes (106@siderus.ru, 138@siderus.ru, etc.)
-  // are internal correspondence/forwards, not external client requests. Mark for manager review.
-  // Exclude form senders (robot@, tilda noreply) which are handled above.
+  // Internal sender / Sent-folder routing — own-domain mailboxes and outgoing
+  // messages (Sent) are internal correspondence, never external client leads.
+  // Exclude website-form notifications, where fromEmail has already been replaced
+  // with the real visitor address.
+  const routing = detectMessageRouting(project, payload, fromEmail);
   const fromDomainForInternal = (fromEmail || "").split("@")[1]?.toLowerCase() || "";
+  const ownAddressForInternal = routing.isOwnAddress || OWN_DOMAINS.has(fromDomainForInternal);
   const isInternalSender =
     !robotFormData && !tildaFormData && !quotedRobotFormData &&
-    fromDomainForInternal && OWN_DOMAINS.has(fromDomainForInternal) &&
+    fromDomainForInternal && ownAddressForInternal &&
     fromEmail !== "robot@siderus.ru";
+  classification.signals = classification.signals || {};
   if (isInternalSender) {
-    classification.signals = classification.signals || {};
     classification.signals.internalSender = true;
     classification.signals.matchedRules = [
       ...(classification.signals.matchedRules || []),
       { id: "internal_sender", classifier: "review", scope: "from", pattern: "own_domain_non_form", weight: 6 }
+    ];
+  }
+  if (routing.isOutgoing) {
+    classification.signals.outgoing = true;
+    classification.signals.sourceFolder = routing.folder;
+    classification.signals.matchedRules = [
+      ...(classification.signals.matchedRules || []),
+      { id: "sent_folder", classifier: "review", scope: "folder", pattern: "outgoing_message", weight: 8 }
     ];
   }
 
@@ -985,6 +996,7 @@ export function analyzeEmail(project, payload) {
       analysisId: randomUUID(),
       createdAt: new Date().toISOString(),
       mailbox: project.mailbox,
+      routing,
       classification,
       sender: spamSender,
       lead: {},
@@ -2163,6 +2175,7 @@ export function analyzeEmail(project, payload) {
     analysisId: randomUUID(),
     createdAt: new Date().toISOString(),
     mailbox: project.mailbox,
+    routing,
     classification,
     sender,
     lead,
@@ -2220,18 +2233,204 @@ export function analyzeEmail(project, payload) {
   return result;
 }
 
+// Position-level PDF/stream residue. Keep this narrow: it must reject PDF
+// operators/object syntax without touching legitimate items such as
+// "Фильтр … / Filter 780248".
+const POSITION_PDF_NOISE_RE = /(?:FlateDecode|endstream|endobj|startxref|ColorSpace|\bSMask\b|\/SMask\b|\bLength\s+\d+|\/Length\b|^Length$|\/Interpolate\b|^Interpolate\b|\/Filter\b|^Filter\s*\/|^ID\s+[<\[]?[0-9a-f]{8,}|\bID\s+[0-9a-f]{16,}|\/Root\b|\bRoot\s+\d+\s+\d+\s+R\b)/iu;
+
+function looksLikePositionPdfNoise(value) {
+  if (value == null) return false;
+  return POSITION_PDF_NOISE_RE.test(String(value));
+}
+
+function sanitizeAnalysisPositions(analysis) {
+  const lead = analysis?.lead;
+  if (!lead) return;
+  const previous = analysis.positionSanitization || { removedCount: 0, reasons: {}, removed: [], removedArticles: [] };
+  const removed = Array.isArray(previous.removed) ? [...previous.removed] : [];
+  const removedArticles = Array.isArray(previous.removedArticles) ? [...previous.removedArticles] : [];
+  const reasons = { ...(previous.reasons || {}) };
+  const removedLineItems = [];
+  const removedArticleNoiseCodes = new Set();
+
+  const inspectItem = (item) => {
+    if (!item) return "empty_article_and_description";
+    const fields = [item.article, item.descriptionRu, item.description, item.name, item.productName];
+    if (fields.some(looksLikePositionPdfNoise)) return "pdf_noise";
+    const qty = Number(item.quantity);
+    if (Number.isFinite(qty) && qty > 10000) return "quantity_gt_10000";
+    const article = String(item.article || "").trim();
+    const description = String(item.descriptionRu || item.description || item.name || item.productName || "").trim();
+    if (!article && !description) return "empty_article_and_description";
+    return null;
+  };
+  const record = (item, reason) => {
+    reasons[reason] = (reasons[reason] || 0) + 1;
+    removedLineItems.push(item);
+    if (reason === "pdf_noise" || reason === "empty_article_and_description") {
+      const code = String(item?.article || "").trim().toUpperCase();
+      if (code) removedArticleNoiseCodes.add(code);
+    }
+    removed.push({
+      article: item?.article || null,
+      description: String(item?.descriptionRu || item?.description || item?.name || item?.productName || "").slice(0, 120),
+      quantity: item?.quantity ?? null,
+      reason
+    });
+  };
+
+  if (Array.isArray(lead.lineItems)) {
+    const kept = [];
+    for (const item of lead.lineItems) {
+      const why = inspectItem(item);
+      if (why) record(item, why);
+      else kept.push(item);
+    }
+    lead.lineItems = kept;
+  }
+  // These collectors are secondary mirrors of lineItems; filter them silently so
+  // the same removed row is not counted twice.
+  if (Array.isArray(lead.productLineItems)) {
+    lead.productLineItems = lead.productLineItems.filter((item) => !inspectItem(item));
+  }
+  if (Array.isArray(lead.productNames)) {
+    lead.productNames = lead.productNames.filter((item) => !looksLikePositionPdfNoise(`${item?.article || ""} ${item?.name || ""}`));
+  }
+  const keptCodes = new Set((lead.lineItems || []).map((item) => String(item?.article || "").trim().toUpperCase()).filter(Boolean));
+  if (Array.isArray(lead.articles)) {
+    lead.articles = lead.articles.filter((article) => {
+      if (looksLikePositionPdfNoise(article)) {
+        removedArticles.push(String(article));
+        return false;
+      }
+      const code = String(article || "").trim().toUpperCase();
+      // A quantity-only rejection removes the lineItem row. A legitimate article
+      // token stays in lead.articles unless the article itself is PDF noise or
+      // the row had neither article nor description.
+      return !(removedArticleNoiseCodes.has(code) && !keptCodes.has(code));
+    });
+  }
+
+  if (removedLineItems.length > 0 || removedArticles.length !== (previous.removedArticles || []).length) {
+    finalizeLeadCounts(lead);
+  }
+  analysis.positionSanitization = {
+    removedCount: removed.length,
+    reasons,
+    removed: removed.slice(-80),
+    removedArticles: [...new Set(removedArticles)].slice(-50)
+  };
+}
+
+function getBrandAliasContext() {
+  const aliasMap = new Map();
+  const canonical = new Set();
+  const aliases = new Set();
+  try {
+    for (const entry of (detectionKb.getBrandAliases() || [])) {
+      const a = String(entry.alias || "").trim().toLowerCase();
+      const c = String(entry.canonical_brand || entry.canonicalBrand || "").trim();
+      if (!c) continue;
+      if (a) {
+        aliasMap.set(a, c);
+        aliases.add(a);
+      }
+      aliasMap.set(c.toLowerCase(), c);
+      canonical.add(c.toLowerCase());
+    }
+  } catch { /* KB optional in tests */ }
+  return { aliasMap, canonical, aliases };
+}
+
+function sanitizeAnalysisBrands(analysis) {
+  const lead = analysis?.lead || {};
+  const classification = analysis?.classification || {};
+  const aliasCtx = getBrandAliasContext();
+  const clean = (values = []) => {
+    // Keep the surface form (e.g. "Novotec" must not become "Novotec EDM");
+    // the KB alias map is used below only to verify the brand independently.
+    const result = sanitizeBrands(values);
+    return {
+      brands: detectionKb.filterOwnBrands(result.brands),
+      rejected: result.rejected || []
+    };
+  };
+  const leadClean = clean(lead.detectedBrands || []);
+  const classClean = clean(classification.detectedBrands || []);
+  const topClean = clean(analysis.detectedBrands || []);
+  const all = uniqueBrands([...leadClean.brands, ...classClean.brands, ...topClean.brands]);
+  const contextInfo = sanitizeBrands(all);
+  const verified = [];
+  const unverified = [];
+  for (const brand of all) {
+    const lower = String(brand || "").trim().toLowerCase();
+    const knownAlias = aliasCtx.canonical.has(lower) || aliasCtx.aliases.has(lower);
+    const knownNomenclature = detectionKb.nomenclatureBrandExists(brand);
+    if (knownAlias || knownNomenclature) verified.push(brand);
+    else unverified.push(brand);
+  }
+  const vendorOffer = classification.label === "Поставщик услуг" || analysis.llmExtraction?.requestType === "vendor_offer";
+  const suspiciousWithManyUnverified = contextInfo.context === "suspicious" && verified.length < Math.ceil(all.length / 2);
+  const suppressBrands = contextInfo.context === "catalog" ||
+    suspiciousWithManyUnverified ||
+    (vendorOffer && ["warning", "suspicious", "catalog"].includes(contextInfo.context));
+  const rejected = [...new Set([...leadClean.rejected, ...classClean.rejected, ...topClean.rejected])];
+  const finalBrands = suppressBrands ? [] : all;
+  lead.detectedBrands = finalBrands;
+  classification.detectedBrands = finalBrands;
+  analysis.detectedBrands = finalBrands;
+  lead.brandContext = contextInfo.context;
+  classification.brandContext = contextInfo.context;
+  if (suppressBrands) {
+    lead.brandMassFlag = true;
+    classification.brandMassFlag = true;
+  }
+  analysis.brandAudit = {
+    context: contextInfo.context,
+    verified,
+    unverified,
+    rejected,
+    suppressed: suppressBrands ? all : [],
+    vendorOffer
+  };
+}
+
+function rebuildIntakeFlowAfterPostProcessing(analysis) {
+  const lead = analysis?.lead || {};
+  const sender = analysis?.sender || {};
+  if (!analysis?.classification) return;
+  sanitizeAnalysisPositions(analysis);
+  sanitizeAnalysisBrands(analysis);
+  hydrateRecognitionSummary(lead, sender);
+  hydrateRecognitionDiagnostics(lead, sender, analysis.attachmentAnalysis, analysis.classification);
+  hydrateRecognitionDecision(lead, sender, analysis.attachmentAnalysis, analysis.classification);
+  const priorFlags = Array.isArray(analysis.intakeFlow?.flags) ? analysis.intakeFlow.flags : [];
+  const routing = analysis.routing || {};
+  analysis.intakeFlow = buildIntakeFlow(analysis.classification.label, analysis.crm || {}, lead, {
+    isMassRequest: priorFlags.includes("mass_request"),
+    sender,
+    internalSender: Boolean(analysis.classification?.signals?.internalSender || routing.isOwnAddress),
+    outgoing: Boolean(analysis.classification?.signals?.outgoing || routing.isOutgoing)
+  });
+}
+
 /**
  * J4 post-processing pipeline. Idempotent — safe to call multiple times.
  * Fills requestType from rules (if not set), reconciles missing-enum list,
- * attaches quality gate verdict.
+ * sanitizes positions/brands, recomputes diagnostics/intake flow, attaches the
+ * email schema and the quality gate verdict.
  */
 export function applyPostProcessing(analysis) {
+  if (!analysis) return;
   applyRequestTypeFallback(analysis);
   reconcileMissingForProcessing(analysis);
-  annotateQualityGate(analysis);
-  if (analysis && analysis._emailSchemaContext) {
+  rebuildIntakeFlowAfterPostProcessing(analysis);
+  // Attach the schema before the gate so first+last name fields are available
+  // to the FIO audit. The schema is derived from the already sanitized lead.
+  if (analysis._emailSchemaContext) {
     attachEmailSchema(analysis, analysis._emailSchemaContext);
   }
+  annotateQualityGate(analysis);
 }
 
 /**
@@ -2273,7 +2472,7 @@ export async function analyzeEmailAsync(project, payload) {
       const rulesFound = buildRulesFoundSummary(result);
       const attachmentText = result.attachmentAnalysis?.combinedText || "";
 
-      const llmData = await llmExtract({
+      const { data: llmData, meta: llmMeta } = await llmExtractWithDiagnostics({
         subject: payload.subject || "",
         body: payload.body || "",
         fromEmail: payload.fromEmail || "",
@@ -2281,10 +2480,46 @@ export async function analyzeEmailAsync(project, payload) {
         rulesFound
       });
 
-      mergeLlmExtraction(result, llmData, payload.messageKey || payload.id || "");
+      if (llmData) {
+        mergeLlmExtraction(result, llmData, payload.messageKey || payload.id || "", llmMeta);
+      } else {
+        // Preserve the reason for the next backlog run / manager; processedAt stays
+        // null so a message that failed one LLM pass is retried later.
+        const prior = result.llmExtraction || {};
+        const failedAt = new Date().toISOString();
+        result.llmExtraction = {
+          ...prior,
+          processedAt: null,
+          model: llmMeta?.model || null,
+          failureReason: llmMeta?.failureReason || "unknown",
+          failure: {
+            status: llmMeta?.status || "unknown",
+            failureReason: llmMeta?.failureReason || "unknown",
+            finishReason: llmMeta?.finishReason || null,
+            httpStatus: llmMeta?.httpStatus || null,
+            attempts: llmMeta?.attempts || 0,
+            usage: llmMeta?.usage || null,
+            error: llmMeta?.error || null,
+            parseError: llmMeta?.parseError || null,
+            at: failedAt
+          }
+        };
+      }
       result.llmConfig = getLlmExtractConfig();
     } catch (err) {
       console.warn("LLM extraction step failed:", err.message);
+      const prior = result.llmExtraction || {};
+      result.llmExtraction = {
+        ...prior,
+        processedAt: null,
+        failureReason: "unexpected_exception",
+        failure: {
+          status: "exception",
+          failureReason: "unexpected_exception",
+          error: String(err?.message || err).slice(0, 200),
+          at: new Date().toISOString()
+        }
+      };
     }
   }
 
@@ -4373,14 +4608,20 @@ function buildIntakeFlow(classification, crm, lead, meta = {}) {
     }
   }
 
-  // Internal sender (own-domain mailbox) — always review, never auto-sync
+  // Internal sender (own-domain mailbox) and Sent-folder messages — always review,
+  // never auto-sync/create a CRM lead. A high-risk ready result also stays in review
+  // until a manager checks it.
   const internalSenderReview = Boolean(meta.internalSender);
+  const outgoingReview = Boolean(meta.outgoing);
+  const highRiskReview = isClient && diagnostics.riskLevel === "high";
 
-  const needsReview = requiresReview || qualityGateTriggered || internalSenderReview;
+  const needsReview = requiresReview || qualityGateTriggered || internalSenderReview || outgoingReview || highRiskReview;
   const flags = [];
   if (meta.isMassRequest) flags.push("mass_request");
   if (qualityGateTriggered) flags.push("quality_gate");
   if (internalSenderReview) flags.push("internal_sender");
+  if (outgoingReview) flags.push("outgoing_message");
+  if (highRiskReview) flags.push("high_risk");
 
   return {
     parseToFields: !isSpam,
@@ -4393,10 +4634,10 @@ function buildIntakeFlow(classification, crm, lead, meta = {}) {
     // New fields
     requiresReview: needsReview,
     reviewReason: needsReview
-      ? (internalSenderReview ? "internal_sender" : qualityGateTriggered ? "quality_gate" : blockingConflicts.length > 0 ? "detection_conflicts" : "low_completeness")
+      ? (outgoingReview ? "outgoing_message" : internalSenderReview ? "internal_sender" : highRiskReview ? "high_risk" : qualityGateTriggered ? "quality_gate" : blockingConflicts.length > 0 ? "detection_conflicts" : "low_completeness")
       : null,
     isVendorInquiry: isVendor,
-    skipCrmSync: isSpam || isVendor,
+    skipCrmSync: isSpam || isVendor || internalSenderReview || outgoingReview,
     flags,
     syncPriority: meta.isMassRequest ? "low" : "normal"
   };
@@ -4548,6 +4789,55 @@ function isFreeDomain(email) {
 
 function isOwnDomain(domain) {
   return OWN_DOMAINS.has(domain);
+}
+
+// Message direction / own-address routing. The archive may contain both INBOX and
+// Sent; production IMAP currently reads INBOX only, but API/archive callers can pass
+// `folder` or `direction`. Own mailbox domain is derived per project so a client
+// mailbox such as info@importpribor.ru is treated as internal for that project
+// without globally classifying that domain as Siderus-owned.
+const SENT_FOLDER_RE = /(?:^|[._\-\/\\\s])sent(?:[._\-\/\\\s]|$)|sent\s*(?:items|messages|mail)|отправленн|исходящ|outbox|outgoing/iu;
+
+function buildOwnAddressSets(project = {}) {
+  const domains = new Set(OWN_DOMAINS);
+  const emails = new Set();
+  const add = (value) => {
+    const raw = String(value || "").trim().toLowerCase();
+    if (!raw) return;
+    if (raw.includes("@")) {
+      emails.add(raw);
+      const d = raw.split("@")[1];
+      if (d) domains.add(d);
+    } else {
+      domains.add(raw.replace(/^@/, ""));
+    }
+  };
+  add(project.mailbox);
+  for (const value of (Array.isArray(project.ownDomains) ? project.ownDomains : [])) add(value);
+  for (const value of (Array.isArray(project.ownEmails) ? project.ownEmails : [])) add(value);
+  for (const value of (Array.isArray(project.ownAddresses) ? project.ownAddresses : [])) add(value);
+  return { domains, emails };
+}
+
+function detectMessageRouting(project, payload = {}, fromEmail = "") {
+  const folder = String(
+    payload.folder ?? payload.mailboxFolder ?? payload.mailbox_folder ??
+    payload.folderName ?? payload.folder_name ?? ""
+  ).trim();
+  const directionRaw = String(payload.direction ?? payload.messageDirection ?? "").trim();
+  const isOutgoing = payload.isSent === true || payload.outgoing === true ||
+    /^(?:outgoing|outbound|sent|исходящ)/iu.test(directionRaw) ||
+    SENT_FOLDER_RE.test(folder) || SENT_FOLDER_RE.test(directionRaw);
+  const { domains, emails } = buildOwnAddressSets(project);
+  const email = String(fromEmail || "").trim().toLowerCase();
+  const domain = email.split("@")[1] || "";
+  const isOwnAddress = Boolean(email) && (emails.has(email) || (domain && domains.has(domain)));
+  return {
+    folder: folder || (isOutgoing ? "Sent" : "Inbox"),
+    direction: isOutgoing ? "outgoing" : "incoming",
+    isOutgoing,
+    isOwnAddress
+  };
 }
 
 function isTrackingHost(domain) {
