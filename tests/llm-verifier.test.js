@@ -118,7 +118,7 @@ test("verification request sends source + extraction snapshot and returns struct
         assert.equal(calls[0].body.temperature, 0);
         assert.deepEqual(calls[0].body.thinking, { type: "disabled" });
         assert.equal(calls[0].body.max_tokens, 4096);
-        assert.match(calls[0].body.messages[0].content, /независимый контролёр/i);
+        assert.match(calls[0].body.messages[0].content, /финальный LLM-приёмщик/i);
         assert.match(calls[0].body.messages[1].content, /AP025/);
         assert.match(calls[0].body.messages[1].content, /"request_type": "quotation"/);
         assert.equal(meta.status, "ok");
@@ -157,6 +157,8 @@ test("verifier verdict/severity drives review; pass with only low issues stays r
     const base = { verdict: "pass", confidence: 0.95, summary: "ok", issues: [], suggested_corrections: null };
     const pass = mergeLlmVerification({}, normalizeVerificationData(base), "k1", { model: "m", attempts: 1 });
     assert.equal(pass.llmVerification.requiresReview, false);
+    assert.equal(pass.llmVerification.accepted, true);
+    assert.equal(pass.llmVerification.finalDecision, "accepted");
     assert.equal(pass.llmVerification.verdict, "pass");
 
     const low = mergeLlmVerification({}, normalizeVerificationData({ ...base, issues: [{ code: "other", severity: "low", field: "other", message: "nit", evidence: "" }] }), "k1");
@@ -168,6 +170,8 @@ test("verifier verdict/severity drives review; pass with only low issues stays r
 
     const verdictReview = mergeLlmVerification({}, normalizeVerificationData({ ...base, verdict: "needs_review" }), "k1");
     assert.equal(verdictReview.llmVerification.requiresReview, true);
+    assert.equal(verdictReview.llmVerification.accepted, false);
+    assert.equal(verdictReview.llmVerification.finalDecision, "review");
 
     assert.equal(normalizeVerificationData({ verdict: "unknown", issues: [] }), null);
     assert.equal(normalizeVerificationData({ verdict: "pass", issues: "bad" }).issues.length, 0);
@@ -205,8 +209,8 @@ test("analyzeEmailAsync runs extraction first and output verification second, fl
         globalThis.fetch = async (_url, options) => {
             const body = JSON.parse(options.body);
             const sys = body.messages?.[0]?.content || "";
-            calls.push(sys.includes("независимый контролёр") ? "verify" : "extract");
-            if (sys.includes("независимый контролёр")) {
+            calls.push(sys.includes("финальный LLM-приёмщик") ? "verify" : "extract");
+            if (sys.includes("финальный LLM-приёмщик")) {
                 return jsonResponse(JSON.stringify({
                     verdict: "needs_review", confidence: 0.8, summary: "Проверить бренд",
                     issues: [{ code: "wrong_brand", severity: "high", field: "brand", article: "AP025", message: "Бренд не подтверждён письмом", evidence: "AP025 — 5 шт." }]

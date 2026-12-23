@@ -68,7 +68,8 @@ const SYSTEM_PROMPT = `Ты — экстрактор структурирова�
 ДОМЕН. Что считается «оборудованием»: приборы КИПиА (датчики, контроллеры, регуляторы), электроника (частотные преобразователи, реле, УЗО), механика (подшипники, редукторы, муфты), трубопроводная арматура (клапаны, задвижки, краны), кабельная продукция (силовые/контрольные кабели, провода), электрооборудование (двигатели, щиты, автоматика), запчасти и расходники промышленного назначения.
 
 ПОДХОД:
-1) Сначала мысленно ответь на 3 вопроса — кто написал (клиент/поставщик/робот), чего хочет (запрос/заказ/коммерческое предложение/рассылка), какие позиции упомянуты.
+0) СНАЧАЛА выполни повторную проверку на спам (is_spam). Правила уже отсеяли типичный спам; ты проверяешь оставшиеся письма. Ставь is_spam=true только при явных признаках спама/массовой рассылки/рекламы/вебинара/автоответа/недоставки/SEO-предложения/подписки. Обычный запрос КП, заказ, уточнение клиента или коммерческое предложение поставщика — это НЕ спам.
+1) Если is_spam=false, мысленно ответь на 3 вопроса — кто написал (клиент/поставщик/робот), чего хочет (запрос/заказ/коммерческое предложение/рассылка), какие позиции упомянуты.
 2) Потом верни JSON строго по схеме без дополнительных полей.
 3) Для каждого поля: если НЕ уверен — верни null, не выдумывай.
 
@@ -84,6 +85,8 @@ ${JSON.stringify(rulesFound, null, 2)}
 
 Верни ровно такой JSON (все поля обязательны; если данных нет — null или []):
 {
+  "is_spam": true | false,
+  "spam_reason": "краткая причина, если is_spam=true; иначе null",
   "articles": [
     {
       "code": "строка, никогда не null",
@@ -117,6 +120,7 @@ D. Карточка контрагента / реквизиты без запр�
 E. Реальный запрос с позициями: заполняй всё.
 
 === ЖЁСТКИЕ ПРАВИЛА ===
+R0. ПОВТОРНАЯ ПРОВЕРКА СПАМА (is_spam). true — только очевидный спам: массовая рекламная рассылка, вебинар/форум/приглашение подписаться, SEO/маркетинговая кампания, автоответ/недоставка, явно нерелевантное письмо. Не считай спамом запрос КП/заказа, коммерческое предложение поставщика, ответ клиента, счёт или техническое уточнение. Если is_spam=true: spam_reason кратко; request_type="other"; articles=[]; brands=[]; sender_name=null; company_name=null; inn=null; kpp=null; sender_phone=null; missing_for_processing=[]; detection_gaps=[].
 R1. articles[].code — СТРОКА, никогда null/пустая. Если код не ясен, но позиция явно упомянута — используй code="DESC:<транслит-латиницей-через-дефис-до-40-символов>" (пример: "DESC:sharovoy-kran-DN50-PN16"). Если позиции вообще нет — не включай запись.
 R2. НЕ артикулы: номера счетов (Счёт № …), ИНН/ОГРН/КПП, номера заявок/тикетов (REQ-…, TK-…, JSW-…), трек-номера, банковские реквизиты, номера договоров, коды ЭДО (Диадок), номера телефонов и их фрагменты, номера пунктов списка (1.3.1, POS.12), единицы/параметры (380V, 75A, 100-240V, DN 65), случайные токены без прикладного смысла (4TUU4U, VY1TTJ).
 R3. Кабели и провода: марка кабеля (ПВ1, КВВГ, ВВГнг, ВВГ, КГтп, РК-75) — это code. Каждое сечение — отдельный article с description, содержащим сечение (пример: code="ПВ1", description="ПВ1 1×2.5", unit="м").
@@ -406,6 +410,68 @@ export async function llmExtract(params) {
 export function mergeLlmExtraction(result, llmData, messageKey = "", llmMeta = null) {
     if (!llmData) return result;
 
+    // --- First LLM stage: secondary spam recheck ------------------------------
+    // Rules already skipped obvious spam before this call. The first LLM may
+    // still spot a newsletter/auto-reply/SEO offer that rules let through.
+    // A positive verdict is authoritative: classify as spam, drop extracted
+    // demand data, and the orchestrator skips the final verification LLM.
+    const llmSaysSpam = llmData.is_spam === true || String(llmData.is_spam ?? "").toLowerCase() === "true";
+    if (llmSaysSpam) {
+        const { model } = cfg();
+        const originalLabel = result.classification?.label || null;
+        if (!result.classification) result.classification = {};
+        result.classification.label = "СПАМ";
+        result.classification.llmReclassified = true;
+        result.classification.llmSpamRecheck = true;
+        result.classification.llmOriginalLabel = originalLabel;
+        result.classification.llmRequestType = llmData.request_type || "other";
+        result.classification.needsReview = false;
+        result.lead = result.lead || {};
+        result.lead.articles = [];
+        result.lead.lineItems = [];
+        result.lead.totalPositions = 0;
+        result.lead.positions = 0;
+        result.lead.detectedBrands = [];
+        result.lead.requestType = "other";
+        if (Array.isArray(result.classification.detectedBrands)) result.classification.detectedBrands = [];
+        result.detectedBrands = [];
+        const spamReason = String(llmData.spam_reason || llmData.spamReason || "").trim().slice(0, 500) || "llm_spam_recheck";
+        result.llmExtraction = {
+            processedAt: new Date().toISOString(),
+            model,
+            requestType: "other",
+            isUrgent: false,
+            isSpam: true,
+            spamReason,
+            spamRecheck: true,
+            missingForProcessing: [],
+            newArticlesAdded: 0,
+            detectionGapsCount: 0,
+            finishReason: llmMeta?.finishReason ?? null,
+            attempts: llmMeta?.attempts ?? null,
+            usage: llmMeta?.usage ?? null,
+            failureReason: null
+        };
+        writeLlmCache(messageKey, {
+            processedAt: result.llmExtraction.processedAt,
+            model,
+            subject: result.rawInput?.subject || "",
+            fromEmail: result.sender?.email || "",
+            classification: "СПАМ",
+            requestType: "other",
+            isUrgent: false,
+            isSpam: true,
+            spamReason,
+            missingForProcessing: [],
+            articles: [],
+            brands: [],
+            contact: {},
+            newArticlesAdded: 0,
+            detectionGaps: []
+        });
+        return result;
+    }
+
     // --- Merge articles -------------------------------------------------------
     const existingCodes = new Set(
         (result.lead?.articles || []).map((a) => String(a).toLowerCase())
@@ -553,6 +619,9 @@ export function mergeLlmExtraction(result, llmData, messageKey = "", llmMeta = n
         model,
         requestType: llmData.request_type || null,
         isUrgent: Boolean(llmData.is_urgent),
+        isSpam: false,
+        spamReason: null,
+        spamRecheck: false,
         missingForProcessing: filteredMissing,
         newArticlesAdded: newLineItems.length,
         detectionGapsCount: Array.isArray(llmData.detection_gaps) ? llmData.detection_gaps.length : 0,
@@ -571,6 +640,8 @@ export function mergeLlmExtraction(result, llmData, messageKey = "", llmMeta = n
         classification: result.classification?.label || "",
         requestType: result.llmExtraction.requestType,
         isUrgent: result.llmExtraction.isUrgent,
+        isSpam: false,
+        spamReason: null,
         missingForProcessing: result.llmExtraction.missingForProcessing,
         articles: (result.lead?.articles || []).slice(),
         brands: (result.detectedBrands || []).slice(),

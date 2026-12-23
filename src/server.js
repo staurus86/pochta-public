@@ -1365,6 +1365,23 @@ async function handleApi(req, res, url) {
             } : null);
             if (savedLlmMeta) newAnalysis.llmExtraction = savedLlmMeta;
             if (msg.analysis?.llmConfig) newAnalysis.llmConfig = msg.analysis.llmConfig;
+            // Reanalysis is rules-only (no LLM call): preserve the first LLM's
+            // secondary spam verdict, otherwise spam could be promoted to client.
+            const savedAsSpam = savedLlmMeta?.isSpam === true || cachedLlm?.isSpam === true || cachedLlm?.classification === "СПАМ";
+            if (savedAsSpam) {
+                newAnalysis.classification = newAnalysis.classification || {};
+                newAnalysis.classification.label = "СПАМ";
+                newAnalysis.classification.llmReclassified = true;
+                newAnalysis.classification.llmSpamRecheck = true;
+                newAnalysis.llmExtraction = { ...(savedLlmMeta || newAnalysis.llmExtraction || {}), isSpam: true, spamRecheck: true, requestType: "other" };
+                newAnalysis.lead = newAnalysis.lead || {};
+                newAnalysis.lead.articles = [];
+                newAnalysis.lead.lineItems = [];
+                newAnalysis.lead.detectedBrands = [];
+                newAnalysis.lead.requestType = "other";
+                newAnalysis.detectedBrands = [];
+                if (Array.isArray(newAnalysis.classification.detectedBrands)) newAnalysis.classification.detectedBrands = [];
+            }
             // Reanalysis is rules-only (no LLM call): preserve the last output
             // verification verdict so a flagged message cannot become ready again.
             if (msg.analysis?.llmVerification) newAnalysis.llmVerification = msg.analysis.llmVerification;
@@ -1570,6 +1587,19 @@ async function handleApi(req, res, url) {
                 newAnalysis.llmExtraction = prior;
                 job.progress.llmFailed++;
               }
+            }
+            if (newAnalysis.llmExtraction?.isSpam === true && newAnalysis.classification?.label !== "СПАМ") {
+              newAnalysis.classification = newAnalysis.classification || {};
+              newAnalysis.classification.label = "СПАМ";
+              newAnalysis.classification.llmReclassified = true;
+              newAnalysis.classification.llmSpamRecheck = true;
+              newAnalysis.lead = newAnalysis.lead || {};
+              newAnalysis.lead.articles = [];
+              newAnalysis.lead.lineItems = [];
+              newAnalysis.lead.detectedBrands = [];
+              newAnalysis.lead.requestType = "other";
+              newAnalysis.detectedBrands = [];
+              applyPostProcessing(newAnalysis);
             }
             // Audit reanalysis must not silently drop an earlier verifier
             // verdict when the fresh verification call failed/was disabled.

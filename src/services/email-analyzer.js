@@ -2541,11 +2541,15 @@ export async function analyzeEmailAsync(project, payload) {
   // provided, reconciles enum, re-evaluates quality gate with new data).
   applyPostProcessing(result);
 
-  // --- Step 3: second LLM pass — independent output verification ------------
-  // Runs after the first extraction and the rule-based gate. It checks the
-  // final structured result against the source email; medium/high findings
-  // requireReview and thus move a would-be ready_for_crm message to review.
-  if (isLlmVerifyEnabled() && !isSpam && result.llmExtraction?.processedAt && !result.llmVerification?.processedAt) {
+  // --- Step 3: final LLM pass — independent output verification -------------
+  // Runs only after the first LLM extraction (including its spam recheck) and
+  // the full deterministic post-processing/gate. If the first LLM classified
+  // the message as spam, stop here: do not spend a second LLM call on it.
+  // Otherwise the final LLM checks the final structured result against the
+  // source; medium/high findings requireReview and move a would-be
+  // ready_for_crm message to review.
+  const isSpamAfterExtraction = result.classification?.label === "СПАМ";
+  if (isLlmVerifyEnabled() && !isSpamAfterExtraction && result.llmExtraction?.processedAt && !result.llmVerification?.processedAt) {
     const verifyCfg = getLlmVerifyConfig();
     if (verifyCfg.scope !== "ready_candidates" || isLlmVerificationCandidate(result)) {
       try {

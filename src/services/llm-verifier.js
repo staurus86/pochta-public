@@ -1,11 +1,13 @@
 /**
- * Second LLM pass: independent audit of the extracted result against the source email.
+ * Final LLM pass: independent acceptance/audit of the result after the first
+ * LLM extraction + deterministic detection recheck (sanitizers, diagnostics,
+ * qualityGate).
  *
- * The first LLM extracts structured data. This pass checks whether the final
- * fields are actually supported by the original email/attachments and returns
- * structured issues. It does not silently rewrite the extraction: a medium/high
- * issue or a non-pass verdict puts the message into review via
- * analysis.llmVerification.requiresReview.
+ * Checks whether the final fields are supported by the original email and
+ * attachments and returns a final verdict + structured issues. It does not
+ * silently rewrite the extraction: a medium/high issue or a non-pass verdict
+ * puts the message into review via analysis.llmVerification.requiresReview.
+ * Messages classified as spam by the first LLM never reach this pass.
  *
  * Env vars (fall back to LLM_EXTRACT_* for key/base URL/model/timeout):
  *   LLM_VERIFY_ENABLED=true        — enable the verification pass
@@ -68,7 +70,7 @@ function llmUsageMeta(usage = {}) {
     };
 }
 
-const VERIFY_SYSTEM_PROMPT = `Ты — независимый контролёр качества (второй LLM) для B2B-дистрибьютора промышленного оборудования. Ты проверяешь готовый JSON-результат первого LLM против исходного письма и вложений. Не доверяй результату на слово: каждая позиция, количество, бренд, реквизит и тип запроса должны подтверждаться исходным текстом.
+const VERIFY_SYSTEM_PROMPT = `Ты — финальный LLM-приёмщик результата (второй LLM) для B2B-дистрибьютора промышленного оборудования. Ты работаешь после первого LLM (он сделал повторную проверку спама и первичное извлечение) и после детерминированного пайплайна перепроверки всей детекции (sanitizers, диагностика, qualityGate). Твоя задача — независимо сверить финальный JSON с исходным письмом и вложениями и принять финальное решение: pass — результат подтверждён и принимается; needs_review — есть существенные сомнения и нужна проверка человеком; reject — результат в целом не соответствует источнику. Не доверяй результату на слово: каждая позиция, количество, бренд, реквизит и тип запроса должны подтверждаться исходным текстом.
 
 ЗАДАЧА:
 1) Сверь каждую позицию articles[] с исходным письмом: артикул/код, бренд, описание, количество, единицу. Отмечай выдуманные или искажённые позиции, которой нет в источнике, и явные несоответствия количества/бренда.
@@ -360,6 +362,8 @@ export function mergeLlmVerification(result, verificationData, messageKey = "", 
         model: meta?.model || c.model,
         scope: c.scope,
         verdict: verificationData.verdict,
+        accepted: !requiresReview,
+        finalDecision: requiresReview ? "review" : "accepted",
         confidence: verificationData.confidence,
         summary: verificationData.summary,
         issues,
