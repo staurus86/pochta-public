@@ -1365,6 +1365,9 @@ async function handleApi(req, res, url) {
             } : null);
             if (savedLlmMeta) newAnalysis.llmExtraction = savedLlmMeta;
             if (msg.analysis?.llmConfig) newAnalysis.llmConfig = msg.analysis.llmConfig;
+            // Reanalysis is rules-only (no LLM call): preserve the last output
+            // verification verdict so a flagged message cannot become ready again.
+            if (msg.analysis?.llmVerification) newAnalysis.llmVerification = msg.analysis.llmVerification;
             // J4: re-run post-processing after LLM cache restore so request-type fallback,
             // missing-enum normalization, and quality gate reflect the merged state.
             applyPostProcessing(newAnalysis);
@@ -1567,6 +1570,12 @@ async function handleApi(req, res, url) {
                 newAnalysis.llmExtraction = prior;
                 job.progress.llmFailed++;
               }
+            }
+            // Audit reanalysis must not silently drop an earlier verifier
+            // verdict when the fresh verification call failed/was disabled.
+            if (isAuditMode && msg.analysis?.llmVerification?.processedAt && !newAnalysis.llmVerification?.processedAt) {
+              newAnalysis.llmVerification = msg.analysis.llmVerification;
+              applyPostProcessing(newAnalysis);
             }
 
             msg.analysis = newAnalysis;

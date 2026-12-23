@@ -7,6 +7,7 @@ import { matchCompanyInCrm } from "./crm-matcher.js";
 import { detectionKb } from "./detection-kb.js";
 import { hybridClassify, isAiEnabled, getAiConfig } from "./ai-classifier.js";
 import { isLlmExtractEnabled, llmExtractWithDiagnostics, mergeLlmExtraction, buildRulesFoundSummary, getLlmExtractConfig } from "./llm-extractor.js";
+import { isLlmVerifyEnabled, getLlmVerifyConfig, llmVerifyWithDiagnostics, mergeLlmVerification, recordLlmVerificationFailure } from "./llm-verifier.js";
 import { applyRequestTypeFallback } from "./request-type-rules.js";
 import { reconcileMissingForProcessing } from "./field-enums.js";
 import { annotateQualityGate } from "./quality-gate.js";
@@ -2418,7 +2419,8 @@ function refreshIntakeFlow(analysis) {
     sender,
     internalSender: Boolean(analysis.classification?.signals?.internalSender || routing.isOwnAddress),
     outgoing: Boolean(analysis.classification?.signals?.outgoing || routing.isOutgoing),
-    qualityGate: analysis.qualityGate
+    qualityGate: analysis.qualityGate,
+    llmVerification: analysis.llmVerification
   });
 }
 
@@ -2539,7 +2541,51 @@ export async function analyzeEmailAsync(project, payload) {
   // provided, reconciles enum, re-evaluates quality gate with new data).
   applyPostProcessing(result);
 
+  // --- Step 3: second LLM pass — independent output verification ------------
+  // Runs after the first extraction and the rule-based gate. It checks the
+  // final structured result against the source email; medium/high findings
+  // requireReview and thus move a would-be ready_for_crm message to review.
+  if (isLlmVerifyEnabled() && !isSpam && result.llmExtraction?.processedAt && !result.llmVerification?.processedAt) {
+    const verifyCfg = getLlmVerifyConfig();
+    if (verifyCfg.scope !== "ready_candidates" || isLlmVerificationCandidate(result)) {
+      try {
+        const { data: verificationData, meta: verificationMeta } = await llmVerifyWithDiagnostics({
+          subject: payload.subject || "",
+          body: payload.body || "",
+          fromEmail: payload.fromEmail || "",
+          attachmentText: result.attachmentAnalysis?.combinedText || "",
+          analysis: result
+        });
+        if (verificationData) {
+          mergeLlmVerification(result, verificationData, payload.messageKey || payload.id || "", verificationMeta);
+        } else {
+          recordLlmVerificationFailure(result, verificationMeta);
+        }
+      } catch (err) {
+        console.warn("LLM verification step failed:", err.message);
+        recordLlmVerificationFailure(result, {
+          status: "exception",
+          failureReason: "unexpected_exception",
+          error: String(err?.message || err).slice(0, 200)
+        });
+      }
+      // Rebuild quality gate, intake flags and final review boundary with the
+      // verifier verdict included.
+      applyPostProcessing(result);
+    }
+  }
+
   return result;
+}
+
+function isLlmVerificationCandidate(result) {
+  if (result.classification?.label !== "Клиент") return false;
+  if (result.intakeFlow?.requiresReview) return false;
+  if (result.qualityGate && result.qualityGate.ok === false) return false;
+  if (result.routing?.isOutgoing || result.routing?.isOwnAddress) return false;
+  if (result.lead?.recognitionDiagnostics?.riskLevel === "high") return false;
+  if (result.crm?.needsClarification) return false;
+  return true;
 }
 
 function sanitizeAttachmentText(text) {
@@ -4629,14 +4675,18 @@ function buildIntakeFlow(classification, crm, lead, meta = {}) {
   const internalSenderReview = Boolean(meta.internalSender);
   const outgoingReview = Boolean(meta.outgoing);
   const highRiskReview = isClient && diagnostics.riskLevel === "high";
+  // Second LLM pass (output verifier) can require a human look even when the
+  // first pass and rule-based gate considered the message ready.
+  const llmVerificationReview = Boolean(meta.llmVerification?.requiresReview) && !isSpam;
 
-  const needsReview = requiresReview || qualityGateTriggered || internalSenderReview || outgoingReview || highRiskReview;
+  const needsReview = requiresReview || qualityGateTriggered || internalSenderReview || outgoingReview || highRiskReview || llmVerificationReview;
   const flags = [];
   if (meta.isMassRequest) flags.push("mass_request");
   if (qualityGateTriggered) flags.push("quality_gate");
   if (internalSenderReview) flags.push("internal_sender");
   if (outgoingReview) flags.push("outgoing_message");
   if (highRiskReview) flags.push("high_risk");
+  if (llmVerificationReview) flags.push("llm_verification");
 
   return {
     parseToFields: !isSpam,
@@ -4649,7 +4699,7 @@ function buildIntakeFlow(classification, crm, lead, meta = {}) {
     // New fields
     requiresReview: needsReview,
     reviewReason: needsReview
-      ? (outgoingReview ? "outgoing_message" : internalSenderReview ? "internal_sender" : highRiskReview ? "high_risk" : qualityGateTriggered ? "quality_gate" : blockingConflicts.length > 0 ? "detection_conflicts" : "low_completeness")
+      ? (outgoingReview ? "outgoing_message" : internalSenderReview ? "internal_sender" : highRiskReview ? "high_risk" : llmVerificationReview ? "llm_verification" : qualityGateTriggered ? "quality_gate" : blockingConflicts.length > 0 ? "detection_conflicts" : "low_completeness")
       : null,
     isVendorInquiry: isVendor,
     skipCrmSync: isSpam || isVendor || internalSenderReview || outgoingReview,
