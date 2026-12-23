@@ -8,6 +8,7 @@ import { detectionKb } from "./detection-kb.js";
 import { hybridClassify, isAiEnabled, getAiConfig } from "./ai-classifier.js";
 import { isLlmExtractEnabled, llmExtractWithDiagnostics, mergeLlmExtraction, buildRulesFoundSummary, getLlmExtractConfig } from "./llm-extractor.js";
 import { isLlmVerifyEnabled, getLlmVerifyConfig, llmVerifyWithDiagnostics, mergeLlmVerification, recordLlmVerificationFailure } from "./llm-verifier.js";
+import { isLlmRepairEnabled, applyVerifierSuggestedCorrections } from "./llm-repair.js";
 import { applyRequestTypeFallback } from "./request-type-rules.js";
 import { reconcileMissingForProcessing } from "./field-enums.js";
 import { annotateQualityGate } from "./quality-gate.js";
@@ -2253,22 +2254,39 @@ function sanitizeAnalysisPositions(analysis) {
   const reasons = { ...(previous.reasons || {}) };
   const removedLineItems = [];
   const removedArticleNoiseCodes = new Set();
+  const normalizeCode = (value) => String(value || "").trim().toUpperCase();
+  const normalizeText = (value) => String(value || "").toLowerCase().replace(/ё/g, "е").replace(/[^a-zа-я0-9]+/g, " ").trim();
+  // A real code is any non-placeholder article in the result. DESC items are
+  // placeholders generated from free text; if one repeats a real code it is a
+  // ghost duplicate, not a second position.
+  const realCodes = (Array.isArray(lead.lineItems) ? lead.lineItems : [])
+    .map((item) => String(item?.article || "").trim())
+    .filter((article) => article && !article.toUpperCase().startsWith("DESC:"));
 
   const inspectItem = (item) => {
     if (!item) return "empty_article_and_description";
     const fields = [item.article, item.descriptionRu, item.description, item.name, item.productName];
     if (fields.some(looksLikePositionPdfNoise)) return "pdf_noise";
+    if (/attachment_filename/i.test(String(item.source || ""))) return "attachment_filename_noise";
     const qty = Number(item.quantity);
     if (Number.isFinite(qty) && qty > 10000) return "quantity_gt_10000";
     const article = String(item.article || "").trim();
     const description = String(item.descriptionRu || item.description || item.name || item.productName || "").trim();
     if (!article && !description) return "empty_article_and_description";
+    if (article.toUpperCase().startsWith("DESC:")) {
+      const text = normalizeText([description, article.slice(5)].filter(Boolean).join(" "));
+      const duplicateOfReal = realCodes.some((code) => {
+        const normalized = normalizeText(code);
+        return normalized.length >= 3 && text.includes(normalized);
+      });
+      if (duplicateOfReal) return "desc_duplicate";
+    }
     return null;
   };
   const record = (item, reason) => {
     reasons[reason] = (reasons[reason] || 0) + 1;
     removedLineItems.push(item);
-    if (reason === "pdf_noise" || reason === "empty_article_and_description") {
+    if (reason !== "quantity_gt_10000") {
       const code = String(item?.article || "").trim().toUpperCase();
       if (code) removedArticleNoiseCodes.add(code);
     }
@@ -2282,10 +2300,22 @@ function sanitizeAnalysisPositions(analysis) {
 
   if (Array.isArray(lead.lineItems)) {
     const kept = [];
+    const seenRealCodes = new Set();
     for (const item of lead.lineItems) {
       const why = inspectItem(item);
-      if (why) record(item, why);
-      else kept.push(item);
+      if (why) {
+        record(item, why);
+        continue;
+      }
+      const code = normalizeCode(item.article);
+      if (code && !code.startsWith("DESC:")) {
+        if (seenRealCodes.has(code)) {
+          record(item, "duplicate_article");
+          continue;
+        }
+        seenRealCodes.add(code);
+      }
+      kept.push(item);
     }
     lead.lineItems = kept;
   }
@@ -2299,6 +2329,7 @@ function sanitizeAnalysisPositions(analysis) {
   }
   const keptCodes = new Set((lead.lineItems || []).map((item) => String(item?.article || "").trim().toUpperCase()).filter(Boolean));
   if (Array.isArray(lead.articles)) {
+    const seenArticles = new Set();
     lead.articles = lead.articles.filter((article) => {
       if (looksLikePositionPdfNoise(article)) {
         removedArticles.push(String(article));
@@ -2308,7 +2339,11 @@ function sanitizeAnalysisPositions(analysis) {
       // A quantity-only rejection removes the lineItem row. A legitimate article
       // token stays in lead.articles unless the article itself is PDF noise or
       // the row had neither article nor description.
-      return !(removedArticleNoiseCodes.has(code) && !keptCodes.has(code));
+      if (removedArticleNoiseCodes.has(code) && !keptCodes.has(code)) return false;
+      if (!code) return true;
+      if (seenArticles.has(code)) return false;
+      seenArticles.add(code);
+      return true;
     });
   }
 
@@ -2576,10 +2611,81 @@ export async function analyzeEmailAsync(project, payload) {
       // Rebuild quality gate, intake flags and final review boundary with the
       // verifier verdict included.
       applyPostProcessing(result);
+      // Optional critic→repair→re-verify loop. The first verification remains
+      // the safety gate; its structured corrections are only a repair attempt
+      // and the repaired result must pass a fresh final verification.
+      if (isLlmRepairEnabled() && result.llmVerification?.requiresReview) {
+        await attemptLlmRepair(result, payload);
+        applyPostProcessing(result);
+      }
     }
   }
 
   return result;
+}
+
+async function attemptLlmRepair(result, payload) {
+  const original = result.llmVerification;
+  if (!original || !original.requiresReview || original.repair?.attempted) return;
+  const repair = applyVerifierSuggestedCorrections(result, original);
+  if (!repair.applied) {
+    result.llmVerification = {
+      ...original,
+      repair: { attempted: false, applied: false, reason: repair.reason, at: new Date().toISOString() }
+    };
+    return;
+  }
+
+  // Rebuild deterministic diagnostics/gate with repaired data, then perform a
+  // fresh final verification. Keep the original verdict while recheck runs so
+  // a crash or failed recheck can never fail-open into ready.
+  delete result.llmVerification;
+  applyPostProcessing(result);
+  let verificationData = null;
+  let verificationMeta = null;
+  try {
+    const recheck = await llmVerifyWithDiagnostics({
+      subject: payload.subject || "",
+      body: payload.body || "",
+      fromEmail: payload.fromEmail || "",
+      attachmentText: result.attachmentAnalysis?.combinedText || "",
+      analysis: result
+    });
+    verificationData = recheck.data;
+    verificationMeta = recheck.meta;
+  } catch (err) {
+    verificationMeta = { status: "exception", failureReason: "unexpected_exception", error: String(err?.message || err).slice(0, 200) };
+  }
+
+  const repairMeta = {
+    attempted: true,
+    applied: true,
+    changed: repair.changed,
+    originalVerdict: original.verdict,
+    originalConfidence: original.confidence,
+    originalIssueCount: original.issueCount,
+    originalHighestSeverity: original.highestSeverity,
+    originalSummary: original.summary,
+    at: new Date().toISOString()
+  };
+
+  if (!verificationData) {
+    result.llmVerification = {
+      ...original,
+      repair: { ...repairMeta, applied: false, recheckFailed: true, recheckFailure: verificationMeta?.failureReason || "unknown" }
+    };
+    return;
+  }
+
+  mergeLlmVerification(result, verificationData, payload.messageKey || payload.id || "", verificationMeta);
+  result.llmVerification.repair = {
+    ...repairMeta,
+    finalVerdict: result.llmVerification.verdict,
+    finalConfidence: result.llmVerification.confidence,
+    finalIssueCount: result.llmVerification.issueCount,
+    finalHighestSeverity: result.llmVerification.highestSeverity,
+    recovered: result.llmVerification.accepted === true
+  };
 }
 
 function isLlmVerificationCandidate(result) {

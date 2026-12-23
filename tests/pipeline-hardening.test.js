@@ -158,6 +158,38 @@ test("position sanitizer: removes PDF operators, qty > 10000 and empty rows befo
   assert.equal(analysis.qualityGate.ok, true, JSON.stringify(analysis.qualityGate.errors));
 });
 
+test("position sanitizer removes filename noise, exact duplicates and DESC ghosts repeating a real article", () => {
+  const analysis = {
+    classification: { label: "Клиент", confidence: 0.9, signals: { matchedRules: [] } },
+    sender: {
+      fullName: "Иванов Иван", firstName: "Иван", lastName: "Иванов",
+      companyName: "ООО Тест", inn: "7704784450", cityPhone: "+7 (495) 123-45-67", sources: {}
+    },
+    lead: {
+      articles: ["46222303", "46222303", "DESC:filtr-46222303", "260817", "RHP LJT 1", "DESC:подшипник RHP LJT 1"],
+      lineItems: [
+        { article: "46222303", descriptionRu: "ФИЛЬТР 46222303", quantity: 1, unit: "шт", source: "freetext" },
+        { article: "DESC:filtr-46222303", descriptionRu: "ФИЛЬТР 46222303", quantity: 1, unit: "шт", source: "freetext" },
+        { article: "46222303", descriptionRu: "ФИЛЬТР 46222303 (дубль)", quantity: 1, unit: "шт", source: "llm" },
+        { article: "260817", descriptionRu: "Файл запроса", quantity: 1, unit: "шт", source: "attachment_filename" },
+        { article: "RHP LJT 1", descriptionRu: "Подшипник шариковый радиально-упорный RHP LJT 1", quantity: 1, unit: "шт", source: "freetext" },
+        { article: "DESC:подшипник RHP LJT 1", descriptionRu: "Подшипник шариковый радиально-упорный RHP LJT 1", quantity: 1, unit: "шт", source: "freetext" }
+      ],
+      detectedBrands: [], productNames: [], sources: {}
+    },
+    crm: { needsClarification: false, isExistingCompany: false, curatorMop: "x", curatorMoz: "y" },
+    llmExtraction: { requestType: "quotation" },
+    routing: { folder: "Inbox", direction: "incoming", isOutgoing: false, isOwnAddress: false },
+    intakeFlow: { flags: [] }
+  };
+  applyPostProcessing(analysis);
+  assert.deepEqual(analysis.lead.lineItems.map((item) => item.article), ["46222303", "RHP LJT 1"]);
+  assert.deepEqual(analysis.lead.articles, ["46222303", "RHP LJT 1"]);
+  assert.equal(analysis.positionSanitization.reasons.attachment_filename_noise, 1);
+  assert.equal(analysis.positionSanitization.reasons.desc_duplicate, 2);
+  assert.equal(analysis.positionSanitization.reasons.duplicate_article, 1);
+});
+
 test("brand sanitizer: dictionary tokens are rejected and a catalog-sized brand dump is not a request brand list", () => {
   const cleaned = sanitizeBrands(["During", "Dimensions", "Must", "INN", "Siemens"]);
   assert.ok(!cleaned.brands.includes("During"));

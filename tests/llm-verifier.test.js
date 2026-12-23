@@ -21,7 +21,7 @@ const project = {
 const ENV_KEYS = [
     "LLM_VERIFY_ENABLED", "LLM_VERIFY_API_KEY", "LLM_VERIFY_BASE_URL", "LLM_VERIFY_MODEL",
     "LLM_VERIFY_TIMEOUT_MS", "LLM_VERIFY_MAX_TOKENS", "LLM_VERIFY_SCOPE", "LLM_VERIFY_FAIL_CLOSED",
-    "LLM_VERIFY_BODY_CHARS", "LLM_VERIFY_ATTACHMENT_CHARS",
+    "LLM_VERIFY_BODY_CHARS", "LLM_VERIFY_ATTACHMENT_CHARS", "LLM_REPAIR_ENABLED",
     "LLM_EXTRACT_ENABLED", "LLM_EXTRACT_API_KEY", "LLM_EXTRACT_BASE_URL", "LLM_EXTRACT_MODEL",
     "AI_ENABLED"
 ];
@@ -283,6 +283,71 @@ test("analyzeEmailAsync runs extraction first and output verification second, fl
         assert.equal(result.intakeFlow.requiresReview, true);
         assert.ok(result.intakeFlow.flags.includes("llm_verification"));
         assert.equal(resolvePipelineStatus(null, result), "review");
+    } finally {
+        restoreEnv(saved);
+    }
+});
+
+test("analyzeEmailAsync repairs verifier findings and requires a fresh pass before accepting", async () => {
+    const saved = saveEnv();
+    try {
+        process.env.AI_ENABLED = "false";
+        process.env.LLM_EXTRACT_ENABLED = "true";
+        process.env.LLM_EXTRACT_API_KEY = "test-key";
+        process.env.LLM_EXTRACT_BASE_URL = "https://api.deepseek.com";
+        process.env.LLM_EXTRACT_MODEL = "deepseek-flash";
+        process.env.LLM_VERIFY_ENABLED = "true";
+        process.env.LLM_VERIFY_API_KEY = "test-key";
+        process.env.LLM_VERIFY_BASE_URL = "https://api.deepseek.com";
+        process.env.LLM_VERIFY_MODEL = "deepseek-flash";
+        process.env.LLM_REPAIR_ENABLED = "true";
+        const calls = [];
+        let verifyCalls = 0;
+        globalThis.fetch = async (_url, options) => {
+            const body = JSON.parse(options.body);
+            const sys = body.messages?.[0]?.content || "";
+            const isVerify = sys.includes("финальный LLM-приёмщик");
+            calls.push(isVerify ? "verify" : "extract");
+            if (!isVerify) {
+                return jsonResponse(JSON.stringify({
+                    articles: [{ code: "AP025", brand: "ABB", description: "Насос AP025", quantity: 10, unit: "шт" }],
+                    brands: ["ABB"], sender_name: "Иван Петров", sender_email: "buyer@example.ru",
+                    sender_phone: "+7 (495) 111-22-33", company_name: "ООО Тест", inn: "7704784450",
+                    kpp: null, ogrn: null, request_type: "quotation", is_urgent: false,
+                    missing_for_processing: [], detection_gaps: []
+                }));
+            }
+            verifyCalls += 1;
+            if (verifyCalls === 1) {
+                return jsonResponse(JSON.stringify({
+                    verdict: "needs_review", confidence: 0.9, summary: "Количество 10 вместо 5",
+                    issues: [{ code: "wrong_quantity", severity: "high", field: "quantity", article: "AP025", message: "В письме 5 шт., в результате 10", evidence: "AP025 — 5 шт." }],
+                    suggested_corrections: {
+                        request_type: "quotation", is_urgent: false,
+                        sender: { company_name: "ООО Тест", inn: "7704784450", kpp: null, phone: "+7 (495) 111-22-33", name: "Иван Петров" },
+                        articles: [{ code: "AP025", brand: "ABB", description: "Насос AP025", quantity: 5, unit: "шт" }],
+                        brands: ["ABB"]
+                    }
+                }));
+            }
+            return jsonResponse(JSON.stringify({ verdict: "pass", confidence: 0.95, summary: "После исправления: 5 шт., позиция подтверждена.", issues: [] }));
+        };
+        const result = await analyzeEmailAsync(project, {
+            messageKey: "repair-integration",
+            fromEmail: "buyer@example.ru",
+            subject: "Запрос КП",
+            body: "Прошу выставить КП на насос AP025 — 5 шт.\n\nС уважением,\nИван Петров\nООО Тест\nИНН 7704784450\nТел. +7 (495) 111-22-33"
+        });
+        assert.deepEqual(calls, ["extract", "verify", "verify"]);
+        assert.equal(result.llmVerification.verdict, "pass");
+        assert.equal(result.llmVerification.accepted, true);
+        assert.equal(result.llmVerification.requiresReview, false);
+        assert.equal(result.llmVerification.repair.attempted, true);
+        assert.equal(result.llmVerification.repair.originalVerdict, "needs_review");
+        assert.equal(result.llmVerification.repair.recovered, true);
+        assert.equal(result.lead.lineItems[0].quantity, 5);
+        assert.equal(result.lead.lineItems[0].brand, "ABB");
+        assert.equal(resolvePipelineStatus(null, result), "ready_for_crm");
     } finally {
         restoreEnv(saved);
     }
