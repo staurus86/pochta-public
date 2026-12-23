@@ -21,6 +21,7 @@ const project = {
 const ENV_KEYS = [
     "LLM_VERIFY_ENABLED", "LLM_VERIFY_API_KEY", "LLM_VERIFY_BASE_URL", "LLM_VERIFY_MODEL",
     "LLM_VERIFY_TIMEOUT_MS", "LLM_VERIFY_MAX_TOKENS", "LLM_VERIFY_SCOPE", "LLM_VERIFY_FAIL_CLOSED",
+    "LLM_VERIFY_BODY_CHARS", "LLM_VERIFY_ATTACHMENT_CHARS",
     "LLM_EXTRACT_ENABLED", "LLM_EXTRACT_API_KEY", "LLM_EXTRACT_BASE_URL", "LLM_EXTRACT_MODEL",
     "AI_ENABLED"
 ];
@@ -127,6 +128,29 @@ test("verification request sends source + extraction snapshot and returns struct
         assert.equal(data.verdict, "needs_review");
         assert.equal(data.issues[0].severity, "medium");
         assert.equal(data.suggested_corrections.articles[0].quantity, 5);
+    } finally {
+        restoreEnv(saved);
+    }
+});
+
+test("verification context includes full body and attachment tails beyond first-LLM slices", async () => {
+    const saved = saveEnv();
+    enableVerify();
+    const body = `${"A".repeat(3600)} ХВОСТ_ПИСЬМА`;
+    const attachmentText = `${"B".repeat(1600)} ХВОСТ_ВЛОЖЕНИЯ`;
+    let sentPrompt = "";
+    globalThis.fetch = async (_url, options) => {
+        sentPrompt = JSON.parse(options.body).messages[1].content;
+        return jsonResponse(JSON.stringify({ verdict: "pass", confidence: 0.9, summary: "ok", issues: [] }));
+    };
+    try {
+        const { data, meta } = await llmVerifyWithDiagnostics({ subject: "Запрос", body, fromEmail: "buyer@example.ru", attachmentText, analysis: syntheticAnalysis });
+        assert.equal(meta.status, "ok");
+        assert.equal(data.verdict, "pass");
+        assert.match(sentPrompt, /ХВОСТ_ПИСЬМА/);
+        assert.match(sentPrompt, /ХВОСТ_ВЛОЖЕНИЯ/);
+        assert.ok(sentPrompt.length > 5000);
+        assert.doesNotMatch(sentPrompt, /обрезан/);
     } finally {
         restoreEnv(saved);
     }

@@ -108,6 +108,7 @@ const VERIFY_SYSTEM_PROMPT = `Ты — финальный LLM-приёмщик �
 - severity="high": выдуманные позиции/бренды/компания/реквизиты, подмена смысла запроса; "medium": существенное несоответствие количества/артикула/типа; "low": второстепенная неточность.
 - issues: максимум 20 действительно значимых; не дублируй одну проблему по разным статьям, если это одна системная ошибка.
 - evidence должна быть дословной цитатой из письма или вложения; если подтверждения нет — пустая строка.
+- Если в исходном тексте есть пометка «обрезан», не называй позицию выдуманной только потому, что её не видно в показанном фрагменте: она могла быть извлечена из невидимой части. Отмечай такое только при явном противоречии видимой части.
 - suggested_corrections заполняй только если исправление очевидно из источника; иначе null/пустые поля. Не придумывай значения.
 - Первый и последний символ ответа — { и }.`;
 
@@ -124,12 +125,29 @@ ${JSON.stringify(snapshot, null, 2)}
 }
 
 function buildEmailContent({ subject, body, fromEmail, attachmentText = "" }) {
+    // The final verifier must see the same evidence the first LLM/rules saw.
+    // The extraction prompt uses short slices (body 3500 / attachments 1500),
+    // but a full structured result may include positions extracted by rules
+    // from the rest of a long attachment. Truncating the verifier context to
+    // the extraction slice makes valid positions look fabricated.
+    const bodyText = String(body || "");
+    const attachmentSource = String(attachmentText || "");
+    const bodyLimit = Math.max(1000, Number(process.env.LLM_VERIFY_BODY_CHARS || 12000));
+    const attachmentLimit = Math.max(1000, Number(process.env.LLM_VERIFY_ATTACHMENT_CHARS || 18000));
+    const bodyPart = bodyText.length > bodyLimit
+        ? `${bodyText.slice(0, bodyLimit)}\n[Текст письма обрезан: показано ${bodyLimit} из ${bodyText.length} символов]`
+        : bodyText;
+    const attachmentPart = attachmentSource
+        ? `\n[Текст из вложений]:\n${attachmentSource.length > attachmentLimit
+            ? `${attachmentSource.slice(0, attachmentLimit)}\n[Текст вложений обрезан: показано ${attachmentLimit} из ${attachmentSource.length} символов]`
+            : attachmentSource}`
+        : "";
     return [
         `От: ${fromEmail}`,
         `Тема: ${subject}`,
         "",
-        String(body || "").slice(0, 3500),
-        attachmentText ? `\n[Текст из вложений]:\n${String(attachmentText).slice(0, 1500)}` : ""
+        bodyPart,
+        attachmentPart
     ].filter(Boolean).join("\n");
 }
 
