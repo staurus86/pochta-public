@@ -433,6 +433,13 @@ export function mergeLlmExtraction(result, llmData, messageKey = "", llmMeta = n
         result.lead.positions = 0;
         result.lead.detectedBrands = [];
         result.lead.requestType = "other";
+        // emailSchema falls back to productNames/articles when lineItems is
+        // empty; clear those demand collections too, otherwise spam keeps a
+        // ghost product list in the positions export after reclassification.
+        for (const key of ["productNames", "productLineItems", "productNamesClean", "productNamesRejected", "nomenclatureMatches", "attachmentHints"]) {
+            if (Array.isArray(result.lead[key]) || result.lead[key] == null) result.lead[key] = [];
+        }
+        result.lead.productNamePrimary = null;
         if (Array.isArray(result.classification.detectedBrands)) result.classification.detectedBrands = [];
         result.detectedBrands = [];
         const spamReason = String(llmData.spam_reason || llmData.spamReason || "").trim().slice(0, 500) || "llm_spam_recheck";

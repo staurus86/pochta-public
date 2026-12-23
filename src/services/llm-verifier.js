@@ -195,6 +195,41 @@ export function buildVerificationSnapshot(analysis) {
     };
 }
 
+function escapeRawControlCharsInJsonStrings(text) {
+    // LLMs sometimes emit literal newlines/tabs inside JSON string values
+    // (e.g. in evidence quotes), which makes JSON.parse fail. Escape only raw
+    // control characters that occur inside quoted strings; structural JSON
+    // whitespace outside strings remains untouched.
+    let out = "";
+    let inString = false;
+    let escaped = false;
+    for (const ch of String(text || "")) {
+        if (!inString) {
+            if (ch === '"') inString = true;
+            out += ch;
+            continue;
+        }
+        if (escaped) {
+            out += ch;
+            escaped = false;
+            continue;
+        }
+        if (ch === "\\") {
+            out += ch;
+            escaped = true;
+            continue;
+        }
+        if (ch === '"') {
+            out += ch;
+            inString = false;
+            continue;
+        }
+        const code = ch.charCodeAt(0);
+        out += code < 0x20 ? `\\u${code.toString(16).padStart(4, "0")}` : ch;
+    }
+    return out;
+}
+
 async function requestVerification({ subject, body, fromEmail, attachmentText = "", analysis }) {
     const c = cfg();
     const meta = {
@@ -285,11 +320,15 @@ async function requestVerification({ subject, body, fromEmail, attachmentText = 
             try {
                 parsed = JSON.parse(jsonMatch[0]);
             } catch (error) {
-                meta.status = "invalid_json";
-                meta.failureReason = "invalid_json";
-                meta.parseError = String(error.message || "").slice(0, 200);
-                if (attempt < 2) { await sleep(250); continue; }
-                return { data: null, meta };
+                try {
+                    parsed = JSON.parse(escapeRawControlCharsInJsonStrings(jsonMatch[0]));
+                } catch (repairError) {
+                    meta.status = "invalid_json";
+                    meta.failureReason = "invalid_json";
+                    meta.parseError = String(repairError.message || error.message || "").slice(0, 200);
+                    if (attempt < 2) { await sleep(250); continue; }
+                    return { data: null, meta };
+                }
             }
             const normalized = normalizeVerificationData(parsed);
             if (!normalized) {

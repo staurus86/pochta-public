@@ -156,6 +156,27 @@ test("verification context includes full body and attachment tails beyond first-
     }
 });
 
+test("raw newlines inside verifier JSON strings are repaired without extra retry", async () => {
+    const saved = saveEnv();
+    enableVerify();
+    let calls = 0;
+    globalThis.fetch = async () => {
+        calls += 1;
+        // Literal newline/tab inside JSON strings — invalid strict JSON, common LLM output.
+        return jsonResponse('{"verdict":"pass","confidence":0.9,"summary":"ok","issues":[{"code":"other","severity":"low","field":"other","message":"line1\nline2\tend","evidence":"a\nb"}]}');
+    };
+    try {
+        const { data, meta } = await llmVerifyWithDiagnostics({ subject: "Запрос", body: "AP025 5 шт.", fromEmail: "buyer@example.ru", analysis: syntheticAnalysis });
+        assert.equal(calls, 1);
+        assert.equal(meta.status, "ok");
+        assert.equal(meta.attempts, 1);
+        assert.equal(data.verdict, "pass");
+        assert.equal(data.issues[0].message, "line1\nline2\tend");
+    } finally {
+        restoreEnv(saved);
+    }
+});
+
 test("invalid verifier JSON is retried once and then fails without corrupting extraction", async () => {
     const saved = saveEnv();
     enableVerify();

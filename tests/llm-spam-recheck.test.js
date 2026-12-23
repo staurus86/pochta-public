@@ -36,7 +36,8 @@ function baseAnalysis() {
         classification: { label: "Клиент", confidence: 0.9, detectedBrands: ["ABB"] },
         lead: {
             articles: ["AP025"], lineItems: [{ article: "AP025", quantity: 5, unit: "шт" }],
-            detectedBrands: ["ABB"], requestType: "quotation"
+            productNames: [{ article: "AP025", name: "Насос" }], productLineItems: [{ article: "AP025" }],
+            productNamePrimary: "Насос", detectedBrands: ["ABB"], requestType: "quotation"
         },
         detectedBrands: ["ABB"],
         sender: { email: "buyer@example.ru", companyName: "ООО Тест" }
@@ -56,6 +57,9 @@ test("first LLM spam recheck overrides rules client label and clears demand data
     assert.deepEqual(result.lead.articles, []);
     assert.deepEqual(result.lead.lineItems, []);
     assert.deepEqual(result.detectedBrands, []);
+    assert.deepEqual(result.lead.productNames, []);
+    assert.deepEqual(result.lead.productLineItems, []);
+    assert.equal(result.lead.productNamePrimary, null);
     assert.equal(result.lead.requestType, "other");
     assert.equal(result.llmExtraction.isSpam, true);
     assert.equal(result.llmExtraction.spamRecheck, true);
@@ -118,6 +122,7 @@ test("analyzeEmailAsync stops after first LLM spam verdict and never calls final
         assert.equal(result.llmExtraction.processedAt != null, true);
         assert.equal(result.llmVerification, undefined);
         assert.equal(result.intakeFlow.parseToFields, false);
+        assert.equal(result.emailSchema?.body?.text?.items?.length ?? 0, 0);
         assert.equal(resolvePipelineStatus(null, result), "ignored_spam");
     } finally {
         restoreEnv(saved);
