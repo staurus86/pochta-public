@@ -386,7 +386,7 @@ export function recordLlmVerificationFailure(result, meta = null) {
         model: meta?.model || c.model,
         scope: c.scope,
         failureReason: meta?.failureReason || "unknown",
-        requiresReview: c.failClosed,
+        requiresReview: prior.requiresReview === true || c.failClosed,
         failure: {
             status: meta?.status || "unknown",
             failureReason: meta?.failureReason || "unknown",
